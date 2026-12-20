@@ -1,11 +1,13 @@
 package handlers
 
 import (
+	apimw "goFarmacia/api/middleware"
 	"goFarmacia/backend"
 	"io"
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
 
 	"github.com/labstack/echo/v4"
 )
@@ -198,6 +200,16 @@ func ActualizarPerfilVendedor(db *backend.Db) echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
+		// Self-profile only: the target is always the caller. Admins edit other
+		// users through PUT /vendedores/:uuid.
+		claims := apimw.GetClaims(c)
+		if claims == nil || claims.UserUUID == "" {
+			return echo.NewHTTPError(http.StatusUnauthorized, "No autenticado")
+		}
+		if (req.UUID != "" && req.UUID != claims.UserUUID) || (c.Param("uuid") != "" && c.Param("uuid") != claims.UserUUID) {
+			return echo.NewHTTPError(http.StatusForbidden, "Solo puedes modificar tu propio perfil")
+		}
+		req.UUID = claims.UserUUID
 		msg, err := db.ActualizarPerfilVendedor(req)
 		if err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
@@ -338,6 +350,12 @@ func RegistrarVenta(db *backend.Db) echo.HandlerFunc {
 		if err := c.Bind(&req); err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
+		// The seller is always the authenticated user, never a client-supplied id.
+		claims := apimw.GetClaims(c)
+		if claims == nil || claims.UserUUID == "" {
+			return echo.NewHTTPError(http.StatusUnauthorized, "No autenticado")
+		}
+		req.VendedorUUID = claims.UserUUID
 		res, err := db.RegistrarVenta(req)
 		if err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
@@ -530,8 +548,20 @@ func ExportarBDSQL(db *backend.Db) echo.HandlerFunc {
 	}
 }
 
+// csvImportModels maps the AdminBD table names to the CSV import models that
+// CargarDesdeCSV knows how to validate and insert.
+var csvImportModels = map[string]string{
+	"productos": "Productos",
+	"clientes":  "Clientes",
+}
+
 func ImportarTablaCSV(db *backend.Db) echo.HandlerFunc {
 	return func(c echo.Context) error {
+		model, ok := csvImportModels[strings.ToLower(c.Param("name"))]
+		if !ok {
+			return echo.NewHTTPError(http.StatusBadRequest,
+				"La importación CSV solo está disponible para las tablas productos y clientes")
+		}
 		file, err := c.FormFile("file")
 		if err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, "archivo requerido")
@@ -553,7 +583,7 @@ func ImportarTablaCSV(db *backend.Db) echo.HandlerFunc {
 		}
 		tmp.Close()
 
-		progressCh, errCh := db.CargarDesdeCSV(tmp.Name(), c.Param("name"))
+		progressCh, errCh := db.CargarDesdeCSV(tmp.Name(), model)
 		var msgs []string
 		for msg := range progressCh {
 			msgs = append(msgs, msg)
@@ -561,7 +591,11 @@ func ImportarTablaCSV(db *backend.Db) echo.HandlerFunc {
 		if err := <-errCh; err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
-		return c.JSON(http.StatusOK, echo.Map{"messages": msgs})
+		summary := "Importación completada"
+		if len(msgs) > 0 {
+			summary = msgs[len(msgs)-1]
+		}
+		return c.JSON(http.StatusOK, echo.Map{"Success": true, "Message": summary, "messages": msgs})
 	}
 }
 
@@ -607,7 +641,13 @@ func EliminarFilaTabla(db *backend.Db) echo.HandlerFunc {
 func AdminTableAction(db *backend.Db) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		name := c.Param("name")
-		action := c.Param("action")
+		var req struct {
+			Action string `json:"action"`
+		}
+		if err := c.Bind(&req); err != nil {
+			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		}
+		action := strings.ToLower(strings.TrimSpace(req.Action))
 		var res backend.OperationResult
 		var err error
 		switch action {
@@ -660,13 +700,16 @@ func GetSetting(db *backend.Db) echo.HandlerFunc {
 func SetSetting(db *backend.Db) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var req struct {
-			Key   string
-			Value string
+			Value string `json:"value"`
 		}
 		if err := c.Bind(&req); err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
-		if err := db.SetSetting(req.Key, req.Value); err != nil {
+		key := c.Param("key")
+		if key == "" {
+			return echo.NewHTTPError(http.StatusBadRequest, "clave requerida")
+		}
+		if err := db.SetSetting(key, req.Value); err != nil {
 			return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 		}
 		return c.NoContent(http.StatusNoContent)

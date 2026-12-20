@@ -64,8 +64,14 @@ func OutlookSincronizarConOpciones(o *backend.OutlookService) echo.HandlerFunc {
 		if err := c.Bind(&opts); err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
-		go o.SincronizarConOpciones(opts)
-		return c.JSON(http.StatusAccepted, map[string]string{"status": "iniciado"})
+		st, err := o.SincronizarConOpciones(opts)
+		return syncStartResponse(c, st, err)
+	}
+}
+
+func OutlookCancelarSync(o *backend.OutlookService) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		return c.JSON(http.StatusOK, echo.Map{"cancelada": o.CancelarSync()})
 	}
 }
 

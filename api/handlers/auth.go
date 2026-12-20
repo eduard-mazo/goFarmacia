@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	apimw "goFarmacia/api/middleware"
 	"goFarmacia/backend"
 	"net/http"
 
@@ -54,11 +55,13 @@ func Register(db *backend.Db) echo.HandlerFunc {
 
 func SetupMFA(db *backend.Db) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		var req struct{ Email string }
-		if err := c.Bind(&req); err != nil {
-			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+		// MFA is always set up for the caller: the email comes from the JWT,
+		// never from the body, so a user cannot reset someone else's secret.
+		claims := apimw.GetClaims(c)
+		if claims == nil || claims.Email == "" {
+			return echo.NewHTTPError(http.StatusUnauthorized, "No autenticado")
 		}
-		resp, err := db.GenerarMFA(req.Email)
+		resp, err := db.GenerarMFA(claims.Email)
 		if err != nil {
 			return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 		}
@@ -69,13 +72,16 @@ func SetupMFA(db *backend.Db) echo.HandlerFunc {
 func EnableMFA(db *backend.Db) echo.HandlerFunc {
 	return func(c echo.Context) error {
 		var req struct {
-			Email string
-			Code  string
+			Code string
 		}
 		if err := c.Bind(&req); err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
-		ok, err := db.HabilitarMFA(req.Email, req.Code)
+		claims := apimw.GetClaims(c)
+		if claims == nil || claims.Email == "" {
+			return echo.NewHTTPError(http.StatusUnauthorized, "No autenticado")
+		}
+		ok, err := db.HabilitarMFA(claims.Email, req.Code)
 		if err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}

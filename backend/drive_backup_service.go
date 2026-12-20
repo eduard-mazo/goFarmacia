@@ -45,7 +45,6 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -117,6 +116,7 @@ type DriveBackupService struct {
 	autoBackup bool
 	lastBackup time.Time
 	nextBackup time.Time
+	tokens     *tokenStore
 }
 
 // NewDriveBackupService creates the service.
@@ -127,6 +127,7 @@ func NewDriveBackupService(db *Db) *DriveBackupService {
 		configDir:  filepath.Join(home, ".config", "goFarmacia"),
 		done:       make(chan struct{}),
 		autoBackup: true,
+		tokens:     newTokenStore(filepath.Join(home, ".config", "goFarmacia", "drive_token.json")),
 	}
 }
 
@@ -187,7 +188,7 @@ func (s *DriveBackupService) RevocarAuthDrive() error {
 	}
 	s.nextBackup = time.Time{}
 	s.mu.Unlock()
-	return os.Remove(s.tokenPath())
+	return s.tokens.Remove()
 }
 
 // GetAutoBackup returns the current auto-backup state.
@@ -513,22 +514,27 @@ func (s *DriveBackupService) RestaurarBackup(fileID string) error {
 		return fmt.Errorf("cerrar archivo temporal: %w", err)
 	}
 
-	// Reset schema, then stream decompressed dump into psql.
-	f, err := os.Open(tmpPath)
+	// Decompress the whole dump to disk first. gzip verifies its CRC and length
+	// only at the end of the stream, so a truncated/corrupt backup is detected
+	// here — before anything in the live database is touched. (Streaming it into
+	// psql would let psql see a clean EOF and COMMIT a partial restore.)
+	sqlPath, err := decompressToTemp(tmpPath)
 	if err != nil {
-		return fmt.Errorf("abrir backup: %w", err)
+		return fmt.Errorf("backup corrupto o incompleto: %w", err)
 	}
-	defer f.Close()
-	gz, err := gzip.NewReader(f)
+	defer os.Remove(sqlPath)
+
+	// Reset schema + restore in ONE transaction (-1 / --single-transaction with
+	// ON_ERROR_STOP): if any statement of the dump fails, psql rolls back the
+	// DROP SCHEMA as well, leaving the original data intact.
+	resetPath, err := writeTempText("gofarmacia-reset-*.sql", "DROP SCHEMA public CASCADE;\nCREATE SCHEMA public;\n")
 	if err != nil {
-		return fmt.Errorf("gzip reader: %w", err)
+		return err
 	}
-	defer gz.Close()
+	defer os.Remove(resetPath)
 
-	resetSQL := "DROP SCHEMA public CASCADE; CREATE SCHEMA public;\n"
-
-	cmd := exec.Command("psql", "--no-password", "--set", "ON_ERROR_STOP=1", "-d", dsn)
-	cmd.Stdin = io.MultiReader(strings.NewReader(resetSQL), gz)
+	cmd := exec.Command("psql", "--no-password", "--single-transaction",
+		"--set", "ON_ERROR_STOP=1", "-d", dsn, "-f", resetPath, "-f", sqlPath)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -537,9 +543,9 @@ func (s *DriveBackupService) RestaurarBackup(fileID string) error {
 			msg = msg[:500] + "…"
 		}
 		if msg == "" {
-			return fmt.Errorf("psql falló: %w", err)
+			return fmt.Errorf("psql falló (sin cambios en la base de datos): %w", err)
 		}
-		return fmt.Errorf("psql falló: %w — %s", err, msg)
+		return fmt.Errorf("psql falló (sin cambios en la base de datos): %w — %s", err, msg)
 	}
 	s.db.Log.Infof("[DriveBackup] Restore OK desde fileID=%s", fileID)
 	EventBus.Emit("drive:restore:done", map[string]string{"fileId": fileID})
@@ -579,12 +585,7 @@ func (s *DriveBackupService) loadOAuth2Config() (*oauth2.Config, error) {
 }
 
 func (s *DriveBackupService) saveToken(tok *oauth2.Token) error {
-	f, err := os.OpenFile(s.tokenPath(), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return json.NewEncoder(f).Encode(tok)
+	return s.tokens.Save(tok)
 }
 
 func (s *DriveBackupService) newDriveSvc() (*drive.Service, error) {
@@ -592,22 +593,12 @@ func (s *DriveBackupService) newDriveSvc() (*drive.Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(s.tokenPath())
+	// Shared, auto-persisting token source (see tokenStore). No overall client
+	// timeout: backup uploads can legitimately take minutes.
+	client, err := s.tokens.HTTPClient(cfg, 0)
 	if err != nil {
-		return nil, fmt.Errorf("drive_token.json no encontrado: %w", err)
+		return nil, err
 	}
-	defer f.Close()
-	tok := &oauth2.Token{}
-	if err := json.NewDecoder(f).Decode(tok); err != nil {
-		return nil, fmt.Errorf("token inválido: %w", err)
-	}
-	// savingTokenSource persists refreshed tokens to disk (prevents 401 after restart)
-	src := &savingTokenSource{
-		inner: cfg.TokenSource(context.Background(), tok),
-		last:  tok.AccessToken,
-		save:  s.saveToken,
-	}
-	client := oauth2.NewClient(context.Background(), src)
 	return drive.NewService(context.Background(), option.WithHTTPClient(client))
 }
 
@@ -679,4 +670,51 @@ func extractHostPort(dsn string) string {
 		return ""
 	}
 	return net.JoinHostPort(host, port)
+}
+
+// decompressToTemp gunzips src into a new temp file and returns its path.
+// Any gzip error (bad header, CRC mismatch, truncated stream) is returned and
+// the partial file is removed.
+func decompressToTemp(src string) (string, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	gz, err := gzip.NewReader(in)
+	if err != nil {
+		return "", err
+	}
+	defer gz.Close()
+	out, err := os.CreateTemp("", "gofarmacia-restore-*.sql")
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(out, gz); err != nil {
+		out.Close()
+		os.Remove(out.Name())
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		os.Remove(out.Name())
+		return "", err
+	}
+	return out.Name(), nil
+}
+
+func writeTempText(pattern, content string) (string, error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return "", err
+	}
+	if _, err := f.WriteString(content); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return "", err
+	}
+	if err := f.Close(); err != nil {
+		os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }

@@ -267,7 +267,13 @@ func (g *GmailService) fetchPDFForInvoice(
 	svc *gmail.Service,
 	job invoiceEnrichJob,
 ) ([]byte, error) {
-	msg, err := svc.Users.Messages.Get("me", job.EmailMessageID).Format("full").Do()
+	// Stored IDs carry a provider prefix ("gmail:<id>"); Outlook rows can't be
+	// fetched through the Gmail API.
+	if strings.HasPrefix(job.EmailMessageID, "outlook:") {
+		return nil, fmt.Errorf("factura importada desde Outlook")
+	}
+	msgID := strings.TrimPrefix(job.EmailMessageID, "gmail:")
+	msg, err := svc.Users.Messages.Get("me", msgID).Format("full").Do()
 	if err != nil {
 		return nil, fmt.Errorf("get message: %w", err)
 	}

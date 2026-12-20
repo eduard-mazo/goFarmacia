@@ -801,7 +801,9 @@ export namespace backend {
 	export class GmailAuthStatus {
 	    authenticated: boolean;
 	    credPresent: boolean;
+	    tokenPresent: boolean;
 	    configDir: string;
+	    authError: string;
 	
 	    static createFrom(source: any = {}) {
 	        return new GmailAuthStatus(source);
@@ -811,18 +813,33 @@ export namespace backend {
 	        if ('string' === typeof source) source = JSON.parse(source);
 	        this.authenticated = source["authenticated"];
 	        this.credPresent = source["credPresent"];
+	        this.tokenPresent = source["tokenPresent"];
 	        this.configDir = source["configDir"];
+	        this.authError = source["authError"];
 	    }
 	}
 	export class GmailSyncProgress {
+	    proveedor: string;
+	    runId: string;
 	    running: boolean;
+	    estado: string;
 	    fase: string;
+	    modo: string;
+	    desde: string;
+	    hasta: string;
+	    origen: string;
+	    inicio: string;
+	    fin: string;
 	    total: number;
 	    procesados: number;
 	    nuevas: number;
 	    duplicadas: number;
 	    errores: number;
 	    ultimoNro: string;
+	    error: string;
+	    reauth: boolean;
+	    ultimaExitosa: string;
+	    log: Array<{ nivel: string; mensaje: string; ts: string }>;
 	
 	    static createFrom(source: any = {}) {
 	        return new GmailSyncProgress(source);
@@ -830,14 +847,27 @@ export namespace backend {
 	
 	    constructor(source: any = {}) {
 	        if ('string' === typeof source) source = JSON.parse(source);
+	        this.proveedor = source["proveedor"];
+	        this.runId = source["runId"];
 	        this.running = source["running"];
+	        this.estado = source["estado"];
 	        this.fase = source["fase"];
+	        this.modo = source["modo"];
+	        this.desde = source["desde"];
+	        this.hasta = source["hasta"];
+	        this.origen = source["origen"];
+	        this.inicio = source["inicio"];
+	        this.fin = source["fin"];
 	        this.total = source["total"];
 	        this.procesados = source["procesados"];
 	        this.nuevas = source["nuevas"];
 	        this.duplicadas = source["duplicadas"];
 	        this.errores = source["errores"];
 	        this.ultimoNro = source["ultimoNro"];
+	        this.error = source["error"];
+	        this.reauth = source["reauth"];
+	        this.ultimaExitosa = source["ultimaExitosa"];
+	        this.log = source["log"];
 	    }
 	}
 	export class IndexInfo {

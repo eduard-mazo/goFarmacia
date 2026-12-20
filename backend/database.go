@@ -250,6 +250,11 @@ type Db struct {
 	dbError   string // last connection error message
 	rawDSN    string // configured DSN (set once from env/config); used by reconnect watcher
 	mu        sync.RWMutex
+	// onConnected starts the background services (Gmail, Bancolombia, Drive,
+	// Outlook). It is registered by StartReconnectWatcher and also called by
+	// ConfigurarDB, so a first-run setup from the UI starts them without a
+	// restart. The callback itself must be idempotent (main guards it with Once).
+	onConnected func()
 }
 
 var (
@@ -647,6 +652,15 @@ func (d *Db) ConfigurarDB(dsn string) error {
 
 	d.Log.Infof("[ConfigurarDB] Base de datos configurada y conectada exitosamente.")
 	d.runMigrations("postgres", dsn)
+
+	// Start the background services now: the reconnect watcher only calls them
+	// on a reconnect, and setupMode is already false here, so it never would.
+	d.mu.RLock()
+	cb := d.onConnected
+	d.mu.RUnlock()
+	if cb != nil {
+		go cb()
+	}
 	return nil
 }
 
@@ -866,6 +880,9 @@ func (d *Db) connectWithFallback(rawDSN string) (*sql.DB, string, error) {
 // onReconnect is invoked (in its own goroutine) after each successful
 // (re)connection so callers can start dependent services.
 func (d *Db) StartReconnectWatcher(ctx context.Context, onReconnect func()) {
+	d.mu.Lock()
+	d.onConnected = onReconnect
+	d.mu.Unlock()
 	go d.reconnectLoop(ctx, onReconnect)
 }
 

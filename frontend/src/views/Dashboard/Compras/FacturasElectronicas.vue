@@ -25,6 +25,7 @@ import {
   Mail, RefreshCw, ShieldCheck, ShieldOff, Eye,
   Search, Loader2, CheckCircle2, AlertCircle, FolderOpen,
   CalendarDays, ChevronDown, FileSearch, ArrowUpDown, ArrowUp, ArrowDown, Terminal,
+  XCircle, Square, History,
 } from "lucide-vue-next";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "vue-sonner";
@@ -38,19 +39,32 @@ import {
   ObtenerFacturasCompra, ObtenerDetalleFacturaCompra,
   ActualizarEstadoFacturaCompra,
   GetGmailSyncProgress,
+  CancelarSync as GmailCancelarSync,
 } from "@/../bridge/go/backend/GmailService";
 import {
   EstadoAuth as OutlookEstadoAuth, IniciarOAuth2 as OutlookIniciarOAuth2,
   RevocarAuth as OutlookRevocarAuth,
   SincronizarConOpciones as OutlookSincronizarConOpciones,
   GetOutlookSyncProgress,
+  CancelarSync as OutlookCancelarSync,
 } from "@/../bridge/go/backend/OutlookService";
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
-interface AuthStatus { authenticated: boolean; credPresent: boolean; configDir: string; }
+interface AuthStatus { authenticated: boolean; credPresent: boolean; configDir: string; tokenPresent?: boolean; authError?: string; }
 interface SyncLogEntry { nivel: string; mensaje: string; ts: string; }
-interface SyncProgreso { running: boolean; fase: string; total: number; procesados: number; nuevas: number; duplicadas: number; errores: number; ultimoNro: string; }
+// State of the current — or, when running is false, the last — sync run.
+// It lives on the server, so the page can be closed/reopened at any time.
+interface SyncProgreso {
+  proveedor: string; runId: string;
+  running: boolean;
+  estado: "" | "en_curso" | "completado" | "error" | "cancelado" | "interrumpido";
+  fase: string; modo: string; desde: string; hasta: string; origen: string;
+  inicio: string; fin: string;
+  total: number; procesados: number; nuevas: number; duplicadas: number; errores: number;
+  ultimoNro: string; error: string; reauth: boolean; ultimaExitosa: string;
+  log: SyncLogEntry[];
+}
 
 type SyncModo = "hoy" | "semana" | "mes" | "rango" | "completo";
 
@@ -71,52 +85,94 @@ const authGmail   = ref<AuthStatus>({ authenticated: false, credPresent: false, 
 const authOutlook = ref<AuthStatus>({ authenticated: false, credPresent: false, configDir: "" });
 const auth = computed(() => activeProvider.value === "gmail" ? authGmail.value : authOutlook.value);
 
-// Sync
-const syncing = ref(false);
+// Sync — the run itself happens on the server; this page only mirrors it.
 const enriqueciendo = ref(false);
 const syncPopoverOpen = ref(false);
 const syncModo = ref<SyncModo>("semana");
 const syncDesde = ref("");
 const syncHasta = ref("");
-const syncLog = ref<SyncLogEntry[]>([]);
 const syncProgreso = ref<SyncProgreso | null>(null);
+const iniciandoSync = ref(false);
+const cancelandoSync = ref(false);
 const logRef = ref<HTMLElement | null>(null);
 
-// Progress polling (recursive setTimeout — never accumulates concurrent calls)
-let progressPollTimer: ReturnType<typeof setTimeout> | null = null;
-let progressPollActive = false;
+const syncing = computed(() => iniciandoSync.value || !!syncProgreso.value?.running);
+const syncLog = computed<SyncLogEntry[]>(() => syncProgreso.value?.log ?? []);
 
-async function progressPollLoop() {
-  if (!progressPollActive) return;
+const progressFetcher = (p: Provider) => (p === "gmail" ? GetGmailSyncProgress : GetOutlookSyncProgress);
+
+// Progress polling (recursive setTimeout — never accumulates concurrent calls).
+// Runs only while a sync is in progress for the provider being shown.
+let progressPollTimer: ReturnType<typeof setTimeout> | null = null;
+let pollProvider: Provider | null = null;
+
+/** Fetches the server-side state for the active provider and reacts to it. */
+async function refreshProgress() {
+  const provider = activeProvider.value;
+  let p: SyncProgreso;
   try {
-    const fetcher = activeProvider.value === "gmail" ? GetGmailSyncProgress : GetOutlookSyncProgress;
-    const p = await fetcher();
-    if (progressPollActive) {
-      syncProgreso.value = p as SyncProgreso;
-    }
-  } catch { /* ignore */ }
-  if (progressPollActive) {
-    progressPollTimer = setTimeout(progressPollLoop, 1000);
+    p = (await progressFetcher(provider)()) as unknown as SyncProgreso;
+  } catch {
+    return;
   }
+  if (provider !== activeProvider.value) return; // user switched provider meanwhile
+  const prev = syncProgreso.value;
+  syncProgreso.value = p;
+  if (p.running) {
+    showConsole.value = true;
+    ensurePolling();
+  } else {
+    stopProgressPoll();
+    // A run we were watching just finished (it may have finished while the
+    // tab was hidden — the state comes from the server, nothing is lost).
+    if (prev?.running && prev.runId === p.runId) onSyncFinished(p);
+  }
+  scrollLog();
 }
 
-function startProgressPoll() {
-  progressPollActive = true;
-  progressPollLoop();
+function ensurePolling() {
+  if (progressPollTimer !== null && pollProvider === activeProvider.value) return;
+  stopProgressPoll();
+  pollProvider = activeProvider.value;
+  const loop = async () => {
+    progressPollTimer = null;
+    await refreshProgress();
+    if (syncProgreso.value?.running && pollProvider === activeProvider.value && progressPollTimer === null) {
+      progressPollTimer = setTimeout(loop, document.hidden ? 5000 : 1000);
+    }
+  };
+  progressPollTimer = setTimeout(loop, 1000);
 }
 
 function stopProgressPoll() {
-  progressPollActive = false;
   if (progressPollTimer !== null) {
     clearTimeout(progressPollTimer);
     progressPollTimer = null;
   }
+  pollProvider = null;
+}
+
+function onSyncFinished(p: SyncProgreso) {
+  switch (p.estado) {
+    case "completado":
+      if (p.nuevas > 0) toast.success(`${p.nuevas} factura(s) nueva(s) importada(s)`);
+      else toast.info("Sincronización completada", { description: "Sin facturas nuevas" });
+      break;
+    case "cancelado":
+      toast.info("Sincronización cancelada", { description: `${p.nuevas} nueva(s) importada(s) antes de cancelar` });
+      break;
+    case "error":
+      toast.error("La sincronización falló", { description: p.error });
+      if (p.reauth) cargarEstadoAuth();
+      break;
+  }
+  if (p.nuevas > 0) cargarFacturas();
 }
 
 const progressPct = computed(() => {
   const p = syncProgreso.value;
   if (!p || p.total === 0) return 0;
-  if (p.fase === "recolectando") return 5; // indeterminate-ish while collecting
+  if (p.fase !== "procesando") return 5; // indeterminate-ish while connecting/collecting
   return Math.round((p.procesados / p.total) * 100);
 });
 
@@ -189,28 +245,72 @@ const scrollLog = () => {
   });
 };
 
-const iniciarSync = () => {
+const iniciarSync = async () => {
   if (syncing.value) return;
   syncPopoverOpen.value = false;
-  syncing.value = true;
   showConsole.value = true;
-  syncLog.value = [];
-  syncProgreso.value = null;
-  // Start polling in-memory progress before the goroutine begins.
-  startProgressPoll();
-  // Fire-and-forget: runs in goroutine on backend, result via SSE event.
-  const sincronizar = activeProvider.value === "gmail" ? GmailSincronizarConOpciones : OutlookSincronizarConOpciones;
-  sincronizar({
-    modo: syncModo.value,
-    desde: syncModo.value === "rango" ? syncDesde.value : "",
-    hasta: syncModo.value === "rango" ? syncHasta.value : "",
-  });
+  iniciandoSync.value = true;
+  const provider = activeProvider.value;
+  const sincronizar = provider === "gmail" ? GmailSincronizarConOpciones : OutlookSincronizarConOpciones;
+  try {
+    const resp = await sincronizar({
+      modo: syncModo.value,
+      desde: syncModo.value === "rango" ? syncDesde.value : "",
+      hasta: syncModo.value === "rango" ? syncHasta.value : "",
+    });
+    if (resp?.status === "en_curso") {
+      toast.info("Ya hay una sincronización en curso", { description: "Mostrando su progreso." });
+    }
+    if (provider === activeProvider.value && resp?.progress) {
+      syncProgreso.value = resp.progress as unknown as SyncProgreso;
+    }
+    // The run continues on the server even if this page is closed.
+    ensurePolling();
+  } catch (e) {
+    toast.error("No se pudo iniciar la sincronización", { description: e instanceof Error ? e.message : String(e) });
+    await cargarEstadoAuth();
+  } finally {
+    iniciandoSync.value = false;
+  }
 };
+
+const cancelarSync = async () => {
+  if (!syncProgreso.value?.running || cancelandoSync.value) return;
+  cancelandoSync.value = true;
+  try {
+    await (activeProvider.value === "gmail" ? GmailCancelarSync() : OutlookCancelarSync());
+    await refreshProgress();
+  } catch (e) {
+    toast.error("No se pudo cancelar", { description: e instanceof Error ? e.message : String(e) });
+  } finally {
+    cancelandoSync.value = false;
+  }
+};
+
+const ESTADO_LABEL: Record<string, string> = {
+  completado: "Completado",
+  error: "Error",
+  cancelado: "Cancelado",
+  interrumpido: "Interrumpido",
+};
+
+const fmtFechaHora = (iso: string) => {
+  if (!iso) return "";
+  const d = new Date(iso);
+  return isNaN(d.getTime()) ? "" : d.toLocaleString("es-CO", { dateStyle: "short", timeStyle: "short" });
+};
+
+/** One-line summary of the last finished run, shown in the header. */
+const ultimaSyncResumen = computed(() => {
+  const p = syncProgreso.value;
+  if (!p || p.running || !p.fin) return "";
+  const origen = p.origen === "auto" ? "automática" : "manual";
+  return `Última sincronización ${origen}: ${fmtFechaHora(p.fin)} · ${ESTADO_LABEL[p.estado] ?? p.estado} · ${p.nuevas} nuevas`;
+});
 
 const enriquecerDesdesPDF = async () => {
   if (enriqueciendo.value || syncing.value) return;
   enriqueciendo.value = true;
-  syncLog.value = [];
   try {
     const res = await EnriquecerDescripciones();
     if (res.Enriquecidas > 0) {
@@ -389,25 +489,17 @@ const currentPage = computed({
 
 // ─── Lifecycle ────────────────────────────────────────────────────────────────
 
-const handleSyncResult = async (res: { nuevas: number; total: number; duplicadas: number; errores: string[]; log: SyncLogEntry[] }) => {
-  stopProgressPoll();
-  syncing.value = false;
-  if (res.log?.length) {
-    syncLog.value.push(...res.log);
-    scrollLog();
-  }
-  syncProgreso.value = {
-    running: false,
-    fase: "",
-    total: res.total ?? 0,
-    procesados: res.total ?? 0,
-    nuevas: res.nuevas ?? 0,
-    duplicadas: res.duplicadas ?? 0,
-    errores: res.errores?.length ?? 0,
-    ultimoNro: "",
-  };
-  if (res.nuevas > 0) {
-    await cargarFacturas();
+// SSE notifications only trigger a re-read of the server state: if an event is
+// missed (tab asleep, SSE reconnecting) the polling / visibility refresh still
+// shows the real outcome.
+const onSyncEvent = (provider: Provider) => () => {
+  if (provider === activeProvider.value) refreshProgress();
+};
+
+const onVisibilityChange = () => {
+  if (!document.hidden) {
+    cargarEstadoAuth();
+    refreshProgress();
   }
 };
 
@@ -415,15 +507,34 @@ onMounted(async () => {
   await cargarEstadoAuth();
   // Load invoices if any provider is authenticated
   if (authGmail.value.authenticated || authOutlook.value.authenticated) cargarFacturas();
+  // Re-attach to a sync started earlier (this or another window, or the auto-sync).
+  await refreshProgress();
 
-  EventsOn("gmail:sync:result", handleSyncResult);
-  EventsOn("outlook:sync:result", handleSyncResult);
+  EventsOn("gmail:sync:start", onSyncEvent("gmail"));
+  EventsOn("gmail:sync:result", onSyncEvent("gmail"));
+  EventsOn("outlook:sync:start", onSyncEvent("outlook"));
+  EventsOn("outlook:sync:result", onSyncEvent("outlook"));
+  EventsOn("gmail:auth:error", cargarEstadoAuth);
+  EventsOn("outlook:auth:error", cargarEstadoAuth);
+  document.addEventListener("visibilitychange", onVisibilityChange);
 });
 
 onUnmounted(() => {
+  // Only the UI stops listening — the sync keeps running on the server.
   stopProgressPoll();
+  EventsOff("gmail:sync:start");
   EventsOff("gmail:sync:result");
+  EventsOff("outlook:sync:start");
   EventsOff("outlook:sync:result");
+  EventsOff("gmail:auth:error");
+  EventsOff("outlook:auth:error");
+  document.removeEventListener("visibilitychange", onVisibilityChange);
+});
+
+watch(activeProvider, () => {
+  stopProgressPoll();
+  syncProgreso.value = null;
+  refreshProgress();
 });
 
 watch(pagination, cargarFacturas, { deep: true });
@@ -549,7 +660,16 @@ watch(busqueda, () => {
           <Mail class="h-4 w-4" />
           Facturas Electrónicas (DIAN)
         </p>
-        <p class="text-xs text-muted-foreground mt-0.5">Importadas desde {{ providerLabel }}</p>
+        <p class="text-xs text-muted-foreground mt-0.5 flex items-center gap-1.5">
+          Importadas desde {{ providerLabel }}
+          <template v-if="ultimaSyncResumen">
+            <span class="text-muted-foreground/40">·</span>
+            <button type="button" class="inline-flex items-center gap-1 hover:text-foreground"
+              title="Ver el registro de la última sincronización" @click="showConsole = true">
+              <History class="h-3 w-3" />{{ ultimaSyncResumen }}
+            </button>
+          </template>
+        </p>
       </div>
       <div class="flex items-center gap-2">
         <!-- Provider selector -->
@@ -580,14 +700,14 @@ watch(busqueda, () => {
             ? 'bg-green-50 text-green-700 border-green-200'
             : 'bg-gray-50 text-gray-500 border-gray-200'">
           <component :is="auth.authenticated ? ShieldCheck : ShieldOff" class="h-3.5 w-3.5" />
-          {{ auth.authenticated ? `${providerLabel} conectado` : "Sin conexión" }}
+          {{ auth.authenticated ? `${providerLabel} conectado` : auth.authError ? "Sesión expirada" : "Sin conexión" }}
         </span>
 
         <Button v-if="!auth.authenticated" size="sm" class="h-7 text-xs gap-1.5" @click="conectarProveedor">
-          <Mail class="h-3.5 w-3.5" />Conectar {{ providerLabel }}
+          <Mail class="h-3.5 w-3.5" />{{ auth.authError ? "Reconectar" : "Conectar" }} {{ providerLabel }}
         </Button>
 
-        <Button v-else variant="ghost" size="sm" class="h-7 text-xs gap-1" @click="desconectarProveedor">
+        <Button v-else variant="ghost" size="sm" class="h-7 text-xs gap-1" :disabled="syncing" @click="desconectarProveedor">
           <ShieldOff class="h-3.5 w-3.5" />Desconectar
         </Button>
 
@@ -696,6 +816,21 @@ watch(busqueda, () => {
       </Alert>
     </div>
 
+    <!-- Refresh token rejected: the account must be connected again -->
+    <div v-if="auth.authError" class="shrink-0 m-4 mb-0">
+      <Alert variant="destructive">
+        <AlertCircle class="h-4 w-4" />
+        <AlertTitle>Reconecta tu cuenta de {{ providerLabel }}</AlertTitle>
+        <AlertDescription class="text-xs space-y-2">
+          <p>{{ auth.authError }}</p>
+          <p>La sincronización automática está en pausa hasta que vuelvas a conectar la cuenta.</p>
+          <Button size="sm" variant="outline" class="h-7 text-xs gap-1.5" @click="conectarProveedor">
+            <RefreshCw class="h-3.5 w-3.5" />Reconectar {{ providerLabel }}
+          </Button>
+        </AlertDescription>
+      </Alert>
+    </div>
+
     <!-- Credentials alert — Outlook -->
     <div v-if="activeProvider === 'outlook' && !authOutlook.credPresent" class="shrink-0 m-4">
       <Alert>
@@ -721,18 +856,24 @@ watch(busqueda, () => {
         <div
           v-if="syncing"
           class="h-full bg-blue-500 transition-all duration-700"
-          :class="syncProgreso?.fase === 'recolectando' ? 'animate-pulse' : ''"
+          :class="syncProgreso?.fase !== 'procesando' ? 'animate-pulse' : ''"
           :style="{ width: progressPct + '%' }"
         />
-        <div v-else-if="syncProgreso" class="h-full bg-green-500 w-full" />
+        <div v-else-if="syncProgreso?.estado" class="h-full w-full"
+          :class="syncProgreso.estado === 'completado' ? 'bg-green-500'
+            : syncProgreso.estado === 'error' ? 'bg-red-500' : 'bg-amber-500'" />
       </div>
 
       <!-- Status row -->
       <div class="flex items-center gap-3 px-3 py-1.5 border-b border-slate-800 text-xs">
         <Loader2 v-if="syncing || enriqueciendo" class="h-3 w-3 animate-spin text-blue-400 shrink-0" />
+        <XCircle v-else-if="syncProgreso?.estado === 'error'" class="h-3 w-3 text-red-400 shrink-0" />
+        <AlertCircle v-else-if="syncProgreso?.estado === 'cancelado' || syncProgreso?.estado === 'interrumpido'"
+          class="h-3 w-3 text-amber-400 shrink-0" />
         <CheckCircle2 v-else class="h-3 w-3 text-green-400 shrink-0" />
 
         <template v-if="syncing && syncProgreso">
+          <span v-if="syncProgreso.origen === 'auto'" class="font-mono text-slate-500">[auto]</span>
           <!-- Phase: collecting IDs -->
           <template v-if="syncProgreso.fase === 'recolectando'">
             <span class="text-slate-400 font-mono">Recolectando mensajes…</span>
@@ -756,12 +897,13 @@ watch(busqueda, () => {
           </template>
         </template>
 
-        <!-- Completed or enriching -->
+        <!-- Finished (state comes from the server, also after closing the page) or enriching -->
         <template v-else-if="!syncing">
           <span class="text-slate-400 font-mono">
-            {{ enriqueciendo ? "Enriqueciendo desde PDF…" : "Completado" }}
+            {{ enriqueciendo ? "Enriqueciendo desde PDF…" : (ESTADO_LABEL[syncProgreso?.estado ?? ""] ?? "Sin sincronizaciones") }}
           </span>
-          <template v-if="syncProgreso && !enriqueciendo">
+          <span v-if="syncProgreso?.fin && !enriqueciendo" class="font-mono text-slate-500">{{ fmtFechaHora(syncProgreso.fin) }}</span>
+          <template v-if="syncProgreso?.estado && !enriqueciendo">
             <span class="font-mono text-slate-300">{{ syncProgreso.total }} revisados</span>
             <span class="font-mono text-green-400">✓ {{ syncProgreso.nuevas }} nuevas</span>
             <span class="font-mono text-slate-500">= {{ syncProgreso.duplicadas }} dup.</span>
@@ -769,11 +911,19 @@ watch(busqueda, () => {
           </template>
         </template>
 
-        <button v-if="!syncing && !enriqueciendo" class="ml-auto text-slate-500 hover:text-slate-300 text-[10px]"
-          @click="syncLog = []; syncProgreso = null; showConsole = false">Cerrar</button>
+        <span v-if="!syncing && syncProgreso?.error && syncProgreso.estado !== 'cancelado'"
+          class="font-mono text-red-400 truncate" :title="syncProgreso.error">{{ syncProgreso.error }}</span>
+
+        <button v-if="syncProgreso?.running" type="button"
+          class="ml-auto inline-flex items-center gap-1 text-slate-400 hover:text-red-300 text-[10px] disabled:opacity-50"
+          :disabled="cancelandoSync" @click="cancelarSync">
+          <Square class="h-2.5 w-2.5" />{{ cancelandoSync ? "Cancelando…" : "Cancelar" }}
+        </button>
+        <button v-else-if="!syncing && !enriqueciendo" class="ml-auto text-slate-500 hover:text-slate-300 text-[10px]"
+          @click="showConsole = false">Cerrar</button>
       </div>
 
-      <!-- Log lines (filled at end from gmail:sync:result) -->
+      <!-- Log lines (live from the server; kept after the run ends) -->
       <div ref="logRef" class="overflow-y-auto max-h-36 px-3 py-1.5 font-mono text-[10px] leading-5 space-y-px">
         <div v-if="syncing && !syncLog.length" class="flex gap-2">
           <span class="text-slate-600 shrink-0 invisible">00:00:00</span>

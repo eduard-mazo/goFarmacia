@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"io"
 	"net/http"
 	"strconv"
@@ -65,10 +66,26 @@ func GmailGetSyncProgress(g *backend.GmailService) echo.HandlerFunc {
 	}
 }
 
+// syncStartResponse maps the result of starting a sync to HTTP: 202 with the
+// new run's state, 409 with the running state if one is already in progress,
+// 400 for invalid options / not connected.
+func syncStartResponse(c echo.Context, st backend.GmailSyncProgress, err error) error {
+	if errors.Is(err, backend.ErrSyncEnCurso) {
+		return c.JSON(http.StatusConflict, echo.Map{
+			"message":  "Ya hay una sincronización en curso",
+			"progress": st,
+		})
+	}
+	if err != nil {
+		return echo.NewHTTPError(http.StatusBadRequest, err.Error())
+	}
+	return c.JSON(http.StatusAccepted, echo.Map{"status": "iniciado", "progress": st})
+}
+
 func GmailSincronizarFacturas(g *backend.GmailService) echo.HandlerFunc {
 	return func(c echo.Context) error {
-		go g.SincronizarFacturas()
-		return c.JSON(http.StatusAccepted, map[string]string{"status": "iniciado"})
+		st, err := g.SincronizarFacturas()
+		return syncStartResponse(c, st, err)
 	}
 }
 
@@ -78,8 +95,14 @@ func GmailSincronizarConOpciones(g *backend.GmailService) echo.HandlerFunc {
 		if err := c.Bind(&opts); err != nil {
 			return echo.NewHTTPError(http.StatusBadRequest, err.Error())
 		}
-		go g.SincronizarConOpciones(opts)
-		return c.JSON(http.StatusAccepted, map[string]string{"status": "iniciado"})
+		st, err := g.SincronizarConOpciones(opts)
+		return syncStartResponse(c, st, err)
+	}
+}
+
+func GmailCancelarSync(g *backend.GmailService) echo.HandlerFunc {
+	return func(c echo.Context) error {
+		return c.JSON(http.StatusOK, echo.Map{"cancelada": g.CancelarSync()})
 	}
 }
 

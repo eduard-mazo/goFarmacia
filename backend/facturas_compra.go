@@ -2,7 +2,9 @@ package backend
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -49,52 +51,62 @@ type FacturasCompraResponse struct {
 	TotalRecords int             `json:"TotalRecords"`
 }
 
-// ExisteFacturaCompraConDetalle is the debug version of ExisteFacturaCompra.
-// Returns (exists, reason, error) where reason describes which DB record caused the match.
-func (d *Db) ExisteFacturaCompraConDetalle(emailMessageID, cufe string) (bool, string, error) {
+// ErrFacturaCompraDuplicada is returned by GuardarFacturaCompra when the
+// document already exists (same CUFE, or — without CUFE — same email message,
+// number, supplier and type). Happens when two runs race on the same message.
+var ErrFacturaCompraDuplicada = errors.New("factura de compra duplicada")
+
+// bareMessageID strips the provider prefix ("gmail:", "outlook:") so rows
+// stored before the prefix existed are matched too.
+func bareMessageID(id string) string {
+	if i := strings.IndexByte(id, ':'); i >= 0 {
+		return id[i+1:]
+	}
+	return id
+}
+
+// ExisteFacturaCompraConDetalle reports whether a document already exists and,
+// if so, which row matched. Deduplication:
+//  1. CUFE (DIAN cryptographic hash — unique per document) when present.
+//  2. Without CUFE: the same email message (either ID format) AND the same
+//     number, supplier and document type. Matching on the message alone would
+//     hide the second document of a ZIP that holds several.
+func (d *Db) ExisteFacturaCompraConDetalle(emailMessageID, cufe, numero, proveedorNIT, tipoDoc string) (bool, string, error) {
 	ctx := context.Background()
-	var numero, matchedCUFE, matchedMsgID, tipodoc string
+	cufe = strings.TrimSpace(cufe)
+	if tipoDoc == "" {
+		tipoDoc = "01"
+	}
+	var matchedNumero, matchedCUFE, matchedMsgID, matchedTipo string
 	err := d.QueryRow(ctx,
 		`SELECT numero_factura,
 		        COALESCE(cufe,''),
 		        COALESCE(email_message_id,''),
 		        COALESCE(tipo_documento,'01')
 		 FROM facturas_compra
-		 WHERE (cufe IS NOT NULL AND cufe != '' AND cufe = $2)
-		    OR (email_message_id = $1 AND (cufe IS NULL OR cufe = ''))
+		 WHERE ($2 <> '' AND cufe = $2)
+		    OR ($2 = '' AND cufe IS NULL
+		        AND email_message_id IN ($1, $6)
+		        AND numero_factura = $3 AND proveedor_nit = $4
+		        AND COALESCE(tipo_documento,'01') = $5)
 		 LIMIT 1`,
-		emailMessageID, cufe,
-	).Scan(&numero, &matchedCUFE, &matchedMsgID, &tipodoc)
-	if err != nil {
-		// no rows = not a duplicate
+		emailMessageID, cufe, numero, proveedorNIT, tipoDoc, bareMessageID(emailMessageID),
+	).Scan(&matchedNumero, &matchedCUFE, &matchedMsgID, &matchedTipo)
+	if errors.Is(err, sql.ErrNoRows) {
 		return false, "", nil
 	}
+	if err != nil {
+		return false, "", err
+	}
 	reason := fmt.Sprintf("ya existe %s[%s] cufe=%.16s… msg=%.16s…",
-		numero, tipodoc, matchedCUFE, matchedMsgID)
+		matchedNumero, matchedTipo, matchedCUFE, matchedMsgID)
 	return true, reason, nil
 }
 
-// ExisteFacturaCompra returns true if an invoice already exists.
-// Deduplication priority:
-//  1. CUFE (DIAN cryptographic hash — unique per document) when present.
-//  2. email_message_id when CUFE is absent (prevents double-import of undocumented mails).
-//
-// Using email_message_id alone would cause false-positives when a single ZIP
-// contains multiple XML documents (e.g. a credit note + the original invoice):
-// the first document saves with that messageID, making the second appear as a duplicate.
-func (d *Db) ExisteFacturaCompra(emailMessageID, cufe string) (bool, error) {
-	ctx := context.Background()
-	var count int
-	err := d.QueryRow(ctx,
-		`SELECT COUNT(*) FROM facturas_compra
-		 WHERE (cufe IS NOT NULL AND cufe != '' AND cufe = $2)
-		    OR (email_message_id = $1 AND (cufe IS NULL OR cufe = ''))`,
-		emailMessageID, cufe,
-	).Scan(&count)
-	return count > 0, err
-}
-
-// GuardarFacturaCompra inserts a purchase invoice and all its line items in one transaction.
+// GuardarFacturaCompra inserts a purchase invoice and all its line items in one
+// transaction. A missing CUFE is stored as NULL (the partial unique index
+// facturas_compra_sin_cufe_unique covers those rows). Returns
+// ErrFacturaCompraDuplicada if the document already exists.
 func (d *Db) GuardarFacturaCompra(f FacturaCompra) error {
 	ctx := context.Background()
 	tx, err := d.BeginTx(ctx)
@@ -103,21 +115,22 @@ func (d *Db) GuardarFacturaCompra(f FacturaCompra) error {
 	}
 	defer tx.Rollback()
 
-	cufe := f.CUFE
-	if cufe == "" {
-		cufe = f.UUID // use UUID as fallback to satisfy unique constraint
+	var cufe any
+	if c := strings.TrimSpace(f.CUFE); c != "" {
+		cufe = c
 	}
 
 	tipoDoc := f.TipoDocumento
 	if tipoDoc == "" {
 		tipoDoc = "01"
 	}
-	_, err = tx.ExecContext(ctx, `
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO facturas_compra
 			(uuid, proveedor_nit, proveedor_nombre, cliente_nit, cliente_nombre,
 			 numero_factura, cufe, fecha_emision, moneda, subtotal, iva, total,
 			 estado, tipo_documento, referencia_documento, email_message_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+		ON CONFLICT DO NOTHING`,
 		f.UUID, f.ProveedorNIT, f.ProveedorNombre, f.ClienteNIT, f.ClienteNombre,
 		f.NumeroFactura, cufe, f.FechaEmision, f.Moneda,
 		f.Subtotal, f.IVA, f.Total, f.Estado,
@@ -125,6 +138,9 @@ func (d *Db) GuardarFacturaCompra(f FacturaCompra) error {
 	)
 	if err != nil {
 		return fmt.Errorf("error insertando factura_compra: %w", err)
+	}
+	if n, err := res.RowsAffected(); err == nil && n == 0 {
+		return ErrFacturaCompraDuplicada
 	}
 
 	for _, det := range f.Detalles {

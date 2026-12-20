@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/gmail/v1"
+	"google.golang.org/api/googleapi"
 	"google.golang.org/api/option"
 )
 
@@ -27,22 +29,22 @@ const (
 	gmailSyncWorkers     = 5 // concurrent message-processing goroutines
 	gmailAutoSyncPeriod  = 30 * time.Minute
 	gmailAutoSyncSetting = "gmail.autoSync"
+	gmailAuthErrSetting  = "gmail.authError"
+	// maxMailAttachmentSize skips oversized "ZIP" attachments (a DIAN invoice
+	// ZIP is a few hundred KB; providers cap attachments at ~25-35 MB anyway).
+	maxMailAttachmentSize = 30 << 20
 )
 
 // GmailService handles Gmail OAuth2 auth and DIAN electronic invoice synchronization.
 type GmailService struct {
-	db             *Db
-	configDir      string
-	syncProgress   GmailSyncProgress
-	syncProgressMu sync.Mutex
+	db        *Db
+	configDir string
+	tokens    *tokenStore
+	sync      *mailSyncRunner
+	auto      *autoSyncDaemon
 
-	// Auto-sync daemon
-	autoMu     sync.Mutex
-	autoSync   bool
-	ticker     *time.Ticker
-	done       chan struct{}
-	lastSync   time.Time
-	nextSync   time.Time
+	authMu  sync.Mutex
+	authErr string // non-empty when the refresh token was rejected (needs re-auth)
 }
 
 // GmailAutoSyncState reports the auto-sync daemon state to the frontend.
@@ -52,13 +54,18 @@ type GmailAutoSyncState struct {
 	Authenticated bool   `json:"authenticated"`
 	NextSync      string `json:"nextSync"`
 	LastSync      string `json:"lastSync"`
+	SyncEnCurso   bool   `json:"syncEnCurso"`
 }
 
 // GmailAuthStatus reports the current authentication state to the frontend.
 type GmailAuthStatus struct {
 	Authenticated bool   `json:"authenticated"`
 	CredPresent   bool   `json:"credPresent"`
+	TokenPresent  bool   `json:"tokenPresent"`
 	ConfigDir     string `json:"configDir"`
+	// AuthError is set when the stored refresh token was rejected (revoked,
+	// expired, password changed…). The account must be connected again.
+	AuthError string `json:"authError"`
 }
 
 // CredencialesInfo holds the safe-to-display fields of credentials.json.
@@ -69,17 +76,18 @@ type CredencialesInfo struct {
 	ClientID  string `json:"ClientID"`
 }
 
-// SyncOptions controls the scope of a Gmail synchronization run.
+// SyncOptions controls the scope of a mailbox synchronization run.
 type SyncOptions struct {
 	// Modo: "hoy" | "semana" | "mes" | "rango" | "completo"
+	// ("incremental" is used internally by the auto-sync daemon).
 	Modo  string `json:"modo"`
-	Desde string `json:"desde"` // YYYY-MM-DD (only used when Modo == "rango")
+	Desde string `json:"desde"` // YYYY-MM-DD for "rango"; RFC3339 for "incremental"
 	Hasta string `json:"hasta"` // YYYY-MM-DD (only used when Modo == "rango")
 }
 
 // SyncLogEntry is one line in the real-time sync log sent to the frontend.
 type SyncLogEntry struct {
-	Nivel   string `json:"nivel"`   // "info" | "ok" | "warn" | "error"
+	Nivel   string `json:"nivel"` // "info" | "ok" | "warn" | "error"
 	Mensaje string `json:"mensaje"`
 	Ts      string `json:"ts"`
 }
@@ -91,50 +99,77 @@ type SyncResult struct {
 	Duplicadas int            `json:"duplicadas"`
 	Errores    []string       `json:"errores"`
 	Log        []SyncLogEntry `json:"log"`
+	Estado     string         `json:"estado"` // completado | error | cancelado
 }
 
-// GmailSyncProgress holds the current state of an in-progress sync.
-// Written from the sync goroutine under syncProgressMu; read via GetGmailSyncProgress
-// (JS→Go call — safe on Linux/WebKit2GTK, does NOT use g_idle_add).
+// GmailSyncProgress is the state of the current — or, when Running is false,
+// the last — sync run of a provider. It is kept on the server (and persisted
+// in app_settings), so the UI can be closed and reopened at any time and still
+// show the real state. Shared by Gmail and Outlook.
 type GmailSyncProgress struct {
-	Running    bool           `json:"running"`
-	Fase       string         `json:"fase"`       // "recolectando" | "procesando" | ""
-	Total      int            `json:"total"`      // total message IDs found so far
-	Procesados int            `json:"procesados"` // messages fully processed
-	Nuevas     int            `json:"nuevas"`
-	Duplicadas int            `json:"duplicadas"`
-	Errores    int            `json:"errores"`
-	UltimoNro  string         `json:"ultimoNro"` // last invoice number processed
-	Log        []SyncLogEntry `json:"log"`       // recent log entries for real-time UI
+	Proveedor  string `json:"proveedor"` // "gmail" | "outlook"
+	RunID      string `json:"runId"`
+	Running    bool   `json:"running"`
+	Estado     string `json:"estado"` // "" | en_curso | completado | error | cancelado | interrumpido
+	Fase       string `json:"fase"`   // conectando | recolectando | procesando | ""
+	Modo       string `json:"modo"`
+	Desde      string `json:"desde"`
+	Hasta      string `json:"hasta"`
+	Origen     string `json:"origen"`     // manual | auto
+	Inicio     string `json:"inicio"`     // RFC3339
+	Fin        string `json:"fin"`        // RFC3339 ("" while running)
+	Total      int    `json:"total"`      // messages found
+	Procesados int    `json:"procesados"` // messages fully processed
+	Nuevas     int    `json:"nuevas"`
+	Duplicadas int    `json:"duplicadas"`
+	Errores    int    `json:"errores"`
+	UltimoNro  string `json:"ultimoNro"` // last invoice number imported
+	Error      string `json:"error"`     // fatal error / cancel reason
+	// ReautenticacionRequerida is true when the run failed because the refresh
+	// token was rejected: the user must connect the account again.
+	ReautenticacionRequerida bool `json:"reauth"`
+	// UltimaExitosa is the start of the last run that completed without errors
+	// (the auto-sync resumes from there).
+	UltimaExitosa string         `json:"ultimaExitosa"`
+	Log           []SyncLogEntry `json:"log"` // recent log entries
 }
 
-// msgProcessResult is the per-message output of procesarMensaje.
+// msgProcessResult is the per-message output of a mailSource.
 // Designed for safe concurrent use in the worker pool.
 type msgProcessResult struct {
 	nuevas     int
 	duplicadas int
 	ultimoNro  string
 	logs       []SyncLogEntry
-	errMsg     string // non-empty on error
+	errMsg     string // non-empty on a per-message error (the run continues)
+	fatal      error  // stops the whole run (e.g. refresh token revoked)
 }
 
 // NewGmailService creates the service. Credentials and token are stored in
 // ~/.config/goFarmacia/ so they survive app updates.
 func NewGmailService(db *Db) *GmailService {
 	home, _ := os.UserHomeDir()
-	return &GmailService{
+	dir := filepath.Join(home, ".config", "goFarmacia")
+	g := &GmailService{
 		db:        db,
-		configDir: filepath.Join(home, ".config", "goFarmacia"),
-		done:      make(chan struct{}),
+		configDir: dir,
+		tokens:    newTokenStore(filepath.Join(dir, "gmail_token.json")),
+		sync:      newMailSyncRunner("gmail", "Gmail", db, gmailSyncWorkers),
 	}
+	g.sync.onReauth = g.setAuthError
+	g.auto = &autoSyncDaemon{
+		settingKey: gmailAutoSyncSetting,
+		period:     gmailAutoSyncPeriod,
+		db:         db,
+		canRun:     func() bool { return g.EstadoAuth().Authenticated },
+		runOnce:    g.runAutoSync,
+	}
+	return g
 }
 
-// GetGmailSyncProgress returns the current in-progress sync state.
-// Safe to call from the frontend at any time (JS→Go message, not g_idle_add).
+// GetGmailSyncProgress returns the state of the current (or last) sync run.
 func (g *GmailService) GetGmailSyncProgress() GmailSyncProgress {
-	g.syncProgressMu.Lock()
-	defer g.syncProgressMu.Unlock()
-	return g.syncProgress
+	return g.sync.Snapshot()
 }
 
 // Startup initialises the service.
@@ -144,141 +179,89 @@ func (g *GmailService) Startup(_ context.Context) {
 	// This is idempotent and runs in the background so it does not block startup.
 	go func() { _, _ = g.db.SincronizarProveedoresDesdeFacturas() }()
 
-	// Restore auto-sync daemon state from persisted setting.
-	if val, err := g.db.GetSetting(gmailAutoSyncSetting); err == nil && val == "true" {
-		g.autoMu.Lock()
-		g.autoSync = true
-		g.autoMu.Unlock()
-		if g.EstadoAuth().Authenticated {
-			g.startAutoTicker()
-		}
+	if v, err := g.db.GetSetting(gmailAuthErrSetting); err == nil {
+		g.authMu.Lock()
+		g.authErr = v
+		g.authMu.Unlock()
 	}
+	g.sync.restore()
+	// Catch up shortly after start: anything received while the server was
+	// down is picked up from the last successful sync.
+	g.auto.restore(1 * time.Minute)
 }
 
-// Shutdown stops the background ticker.
+// Shutdown stops the background daemon and cancels a running sync.
 func (g *GmailService) Shutdown() {
-	g.autoMu.Lock()
-	defer g.autoMu.Unlock()
-	if g.ticker != nil {
-		g.ticker.Stop()
-		g.ticker = nil
-	}
-	select {
-	case <-g.done:
-	default:
-		close(g.done)
-	}
+	g.auto.halt()
+	g.sync.Cancel()
 }
 
 // GetAutoSync returns the current auto-sync daemon state.
 func (g *GmailService) GetAutoSync() GmailAutoSyncState {
-	g.autoMu.Lock()
-	defer g.autoMu.Unlock()
+	enabled, looping, next := g.auto.status()
 	state := GmailAutoSyncState{
-		Enabled:       g.autoSync,
-		Running:       g.ticker != nil,
+		Enabled:       enabled,
+		Running:       looping,
 		Authenticated: g.EstadoAuth().Authenticated,
+		SyncEnCurso:   g.sync.IsRunning(),
 	}
-	if !g.nextSync.IsZero() && g.autoSync {
-		state.NextSync = g.nextSync.Format(time.RFC3339)
+	if enabled && !next.IsZero() {
+		state.NextSync = next.Format(time.RFC3339)
 	}
-	if !g.lastSync.IsZero() {
-		state.LastSync = g.lastSync.Format(time.RFC3339)
+	if t := g.sync.LastFinished(); !t.IsZero() {
+		state.LastSync = t.Format(time.RFC3339)
 	}
 	return state
 }
 
-// SetAutoSync enables or disables the background sync ticker and persists it.
+// SetAutoSync enables or disables the background sync and persists it.
 func (g *GmailService) SetAutoSync(enabled bool) {
-	g.autoMu.Lock()
-	g.autoSync = enabled
-	if !enabled && g.ticker != nil {
-		g.ticker.Stop()
-		g.ticker = nil
-		// Signal the running goroutine to exit; otherwise it would block on
-		// ticker.C (which Stop never closes) forever — leaking on every toggle.
-		// startAutoTicker recreates the channel on the next enable.
-		select {
-		case <-g.done:
-		default:
-			close(g.done)
-		}
-	}
-	shouldStart := enabled && g.ticker == nil
-	g.autoMu.Unlock()
-
-	val := "false"
-	if enabled {
-		val = "true"
-	}
-	_ = g.db.SetSetting(gmailAutoSyncSetting, val)
-
-	if shouldStart && g.EstadoAuth().Authenticated {
-		g.startAutoTicker()
-	}
+	g.auto.setEnabled(enabled)
 }
 
-// startAutoTicker spins up the periodic sync goroutine. Caller must have
-// verified authentication; runs Modo:"hoy" to keep each tick cheap.
-func (g *GmailService) startAutoTicker() {
-	g.autoMu.Lock()
-	if g.ticker != nil {
-		g.autoMu.Unlock()
-		return
+// runAutoSync is one tick of the daemon: an incremental sync from the last
+// successful run. Skipped silently if a manual sync is already running.
+func (g *GmailService) runAutoSync() {
+	opts := incrementalOptions(g.sync.LastSuccess())
+	if _, err := g.sync.Run(opts, "auto", g.newSource); err != nil && !errors.Is(err, ErrSyncEnCurso) {
+		g.db.Log.Warnf("[Gmail auto-sync] %v", err)
 	}
-	// Ensure the done channel is fresh in case Shutdown() closed it previously.
-	select {
-	case <-g.done:
-		g.done = make(chan struct{})
-	default:
-	}
-	g.ticker = time.NewTicker(gmailAutoSyncPeriod)
-	g.nextSync = time.Now().Add(gmailAutoSyncPeriod)
-	done := g.done
-	ticker := g.ticker
-	g.autoMu.Unlock()
-
-	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				g.autoMu.Lock()
-				enabled := g.autoSync
-				g.autoMu.Unlock()
-				if !enabled {
-					continue
-				}
-				if !g.EstadoAuth().Authenticated {
-					continue
-				}
-				// Reuse the existing sync path; keep the window small.
-				result := g.ejecutarSync(SyncOptions{Modo: "hoy"})
-				g.autoMu.Lock()
-				g.lastSync = time.Now()
-				g.nextSync = time.Now().Add(gmailAutoSyncPeriod)
-				g.autoMu.Unlock()
-				EventBus.Emit("gmail:sync:result", result)
-			}
-		}
-	}()
 }
 
 func (g *GmailService) credPath() string  { return filepath.Join(g.configDir, "credentials.json") }
-func (g *GmailService) tokenPath() string { return filepath.Join(g.configDir, "gmail_token.json") }
+func (g *GmailService) tokenPath() string { return g.tokens.path }
 
 // ConfigDir returns the directory path where credentials.json must be placed.
 func (g *GmailService) ConfigDir() string { return g.configDir }
 
-// EstadoAuth checks whether OAuth2 credentials and token are present.
+// EstadoAuth reports whether OAuth2 credentials and a usable token are present.
 func (g *GmailService) EstadoAuth() GmailAuthStatus {
 	_, credErr := os.Stat(g.credPath())
-	_, tokErr := os.Stat(g.tokenPath())
+	tokOK := g.tokens.Exists()
+	g.authMu.Lock()
+	authErr := g.authErr
+	g.authMu.Unlock()
 	return GmailAuthStatus{
-		Authenticated: credErr == nil && tokErr == nil,
+		Authenticated: credErr == nil && tokOK && authErr == "",
 		CredPresent:   credErr == nil,
+		TokenPresent:  tokOK,
 		ConfigDir:     g.configDir,
+		AuthError:     authErr,
+	}
+}
+
+// setAuthError records (and persists) that the refresh token was rejected.
+// The auto-sync daemon pauses until the account is connected again.
+func (g *GmailService) setAuthError(msg string) {
+	g.authMu.Lock()
+	g.authErr = msg
+	g.authMu.Unlock()
+	_ = g.db.SetSetting(gmailAuthErrSetting, msg)
+	g.tokens.Reset()
+	if msg != "" {
+		g.auto.halt()
+		g.db.Log.Warnf("[Gmail] re-autenticación requerida: %s", msg)
+		EventBus.Emit("gmail:auth:error", msg)
 	}
 }
 
@@ -295,83 +278,65 @@ func (g *GmailService) loadOAuth2Config() (*oauth2.Config, error) {
 	return cfg, nil
 }
 
-// IniciarOAuth2 builds the Google auth URL, opens the system browser, and
-// starts a local callback server on port 8094 to capture the auth code automatically.
-// Returns the auth URL so the frontend can show it as a fallback link.
+// IniciarOAuth2 builds the Google auth URL and starts a local callback server
+// on port 8094 to capture the auth code automatically. Returns the auth URL
+// so the frontend can open it.
+//
+// AccessTypeOffline + ApprovalForce make Google always return a refresh token
+// (it omits it on repeat consents otherwise), so the connection survives
+// access-token expiry and restarts.
 func (g *GmailService) IniciarOAuth2() (string, error) {
 	cfg, err := g.loadOAuth2Config()
 	if err != nil {
 		return "", err
 	}
-	authURL := cfg.AuthCodeURL("state-token", oauth2.AccessTypeOffline, oauth2.ApprovalForce)
-	go g.startCallbackServer(cfg)
+	state := newOAuthState()
+	authURL := cfg.AuthCodeURL(state, oauth2.AccessTypeOffline, oauth2.ApprovalForce)
+	go func() {
+		err := serveOAuthCallback(gmailCallbackPort, gmailCallbackPath, state,
+			oauthSuccessPage("Autenticación exitosa", "Gmail conectado correctamente. Puedes cerrar esta ventana."),
+			func(code string) error { return g.completarOAuth(cfg, code) })
+		if err != nil {
+			g.db.Log.Errorf("[Gmail OAuth] servidor de callback: %v", err)
+		}
+	}()
 	return authURL, nil
+}
+
+// completarOAuth exchanges the code, stores the token and clears any re-auth flag.
+func (g *GmailService) completarOAuth(cfg *oauth2.Config, code string) error {
+	ctx, cancel := context.WithTimeout(oauthHTTPContext(), 30*time.Second)
+	defer cancel()
+	tok, err := cfg.Exchange(ctx, code)
+	if err != nil {
+		return fmt.Errorf("intercambio de código: %w", err)
+	}
+	if tok.RefreshToken == "" {
+		// Without a refresh token the connection would die in ~1 hour.
+		if old, err := g.tokens.Load(); err == nil && old.RefreshToken != "" {
+			tok.RefreshToken = old.RefreshToken
+		} else {
+			return fmt.Errorf("Google no devolvió un refresh_token — quita el acceso de la app en myaccount.google.com/permissions y conecta de nuevo")
+		}
+	}
+	if err := g.tokens.Save(tok); err != nil {
+		return fmt.Errorf("guardar token: %w", err)
+	}
+	g.setAuthError("")
+	g.auto.ensure(10 * time.Second) // auto-sync was enabled before the token existed / re-auth
+	EventBus.Emit("gmail:auth:ok", nil)
+	return nil
 }
 
 // RevocarAuth deletes the saved token, forcing re-authentication.
 func (g *GmailService) RevocarAuth() error {
-	g.autoMu.Lock()
-	if g.ticker != nil {
-		g.ticker.Stop()
-		g.ticker = nil
-		select {
-		case <-g.done:
-		default:
-			close(g.done)
-		}
-	}
-	g.autoMu.Unlock()
-	return os.Remove(g.tokenPath())
-}
-
-func (g *GmailService) startCallbackServer(cfg *oauth2.Config) {
-	mux := http.NewServeMux()
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", gmailCallbackPort), Handler: mux}
-
-	mux.HandleFunc(gmailCallbackPath, func(w http.ResponseWriter, r *http.Request) {
-		code := r.URL.Query().Get("code")
-		if code == "" {
-			http.Error(w, "Código de autorización no recibido", http.StatusBadRequest)
-			return
-		}
-		tok, err := cfg.Exchange(context.Background(), code)
-		if err != nil {
-			http.Error(w, "Error al intercambiar el código: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		if err := g.saveToken(tok); err != nil {
-			http.Error(w, "Error al guardar el token: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		// If auto-sync was enabled before the token existed, start the ticker now.
-		g.autoMu.Lock()
-		shouldStart := g.autoSync && g.ticker == nil
-		g.autoMu.Unlock()
-		if shouldStart {
-			g.startAutoTicker()
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, `<!doctype html><html><head><meta charset="utf-8">
-<style>body{font-family:system-ui,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;background:#f8fafc}
-.card{background:#fff;border-radius:12px;padding:48px;text-align:center;box-shadow:0 4px 24px rgba(0,0,0,.08);max-width:400px}
-h2{color:#16a34a;margin-bottom:8px}p{color:#64748b}</style></head>
-<body><div class="card"><h2>✅ Autenticación exitosa</h2>
-<p>Gmail conectado correctamente. Puedes cerrar esta ventana.</p></div></body></html>`)
-		go func() {
-			time.Sleep(500 * time.Millisecond)
-			srv.Shutdown(context.Background())
-		}()
-	})
-	_ = srv.ListenAndServe()
-}
-
-func (g *GmailService) saveToken(tok *oauth2.Token) error {
-	f, err := os.OpenFile(g.tokenPath(), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
+	g.auto.halt()
+	g.sync.Cancel()
+	if err := g.tokens.Remove(); err != nil {
 		return err
 	}
-	defer f.Close()
-	return json.NewEncoder(f).Encode(tok)
+	g.setAuthError("")
+	return nil
 }
 
 func (g *GmailService) newGmailSvc() (*gmail.Service, error) {
@@ -379,274 +344,256 @@ func (g *GmailService) newGmailSvc() (*gmail.Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(g.tokenPath())
+	client, err := g.tokens.HTTPClient(cfg, 90*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("no autenticado — ejecuta IniciarOAuth2 primero")
+		return nil, err
 	}
-	defer f.Close()
-	tok := &oauth2.Token{}
-	if err := json.NewDecoder(f).Decode(tok); err != nil {
-		return nil, fmt.Errorf("token inválido: %w", err)
-	}
-	// savingTokenSource (defined in bancolombia_service.go, same package) persists
-	// refreshed access tokens to disk so subsequent app restarts don't hit 401/invalid_grant.
-	src := &savingTokenSource{
-		inner: cfg.TokenSource(context.Background(), tok),
-		last:  tok.AccessToken,
-		save:  g.saveToken,
-	}
-	client := oauth2.NewClient(context.Background(), src)
 	return gmail.NewService(context.Background(), option.WithHTTPClient(client))
 }
 
-// SincronizarFacturas runs a full historical sync. Kept for backward compat.
-func (g *GmailService) SincronizarFacturas() {
-	g.SincronizarConOpciones(SyncOptions{Modo: "completo"})
-}
-
-// SincronizarConOpciones starts Gmail sync in a background goroutine and returns
-// immediately so the Wails call never blocks the UI thread.
-// Events emitted:
-//
-//	"gmail:sync:log"      → SyncLogEntry  (only for new invoices and errors; NOT for duplicates)
-//	"gmail:sync:progreso" → progress counters (emitted every 10 messages)
-//	"gmail:sync:result"   → SyncResult  (emitted once when complete)
-func (g *GmailService) SincronizarConOpciones(opts SyncOptions) {
-	go func() {
-		result := g.ejecutarSync(opts)
-		EventBus.Emit("gmail:sync:result", result)
-	}()
-}
-
-// ejecutarSync performs the actual Gmail sync in two phases:
-//  1. Collect all message IDs via paginated list calls (fast).
-//  2. Process messages concurrently with gmailSyncWorkers goroutines.
-//
-// NO EventsEmit calls happen here — all results are collected in memory and
-// delivered in ONE "gmail:sync:result" event at the end. In-flight progress
-// is exposed via GetGmailSyncProgress() for frontend polling.
-func (g *GmailService) ejecutarSync(opts SyncOptions) SyncResult {
-	result := SyncResult{Errores: []string{}, Log: []SyncLogEntry{}}
-	var logMu sync.Mutex
-
-	// Reset in-memory progress state.
-	g.syncProgressMu.Lock()
-	g.syncProgress = GmailSyncProgress{
-		Running: true,
-		Fase:    "recolectando",
-		Log:     []SyncLogEntry{}, // Clear logs for the new run
+// newSource connects to Gmail for one sync run. It forces a token refresh up
+// front so an expired/revoked refresh token is reported immediately and
+// clearly instead of as N per-message failures.
+func (g *GmailService) newSource() (mailSource, error) {
+	cfg, err := g.loadOAuth2Config()
+	if err != nil {
+		return nil, err
 	}
-	g.syncProgressMu.Unlock()
-
-	log := func(nivel, msg string) {
-		entry := SyncLogEntry{
-			Nivel:   nivel,
-			Mensaje: msg,
-			Ts:      time.Now().Format("15:04:05"),
-		}
-		logMu.Lock()
-		result.Log = append(result.Log, entry)
-		logMu.Unlock()
-
-		g.syncProgressMu.Lock()
-		g.syncProgress.Log = append(g.syncProgress.Log, entry)
-		// Keep a reasonable limit for the live log (e.g., last 200 entries)
-		if len(g.syncProgress.Log) > 200 {
-			g.syncProgress.Log = g.syncProgress.Log[len(g.syncProgress.Log)-200:]
-		}
-		g.syncProgressMu.Unlock()
-
-		// Also emit via EventBus for real-time UI updates
-		EventBus.Emit("gmail:sync:log", entry)
+	src, err := g.tokens.TokenSource(cfg)
+	if err != nil {
+		return nil, err
 	}
-
-	defer func() {
-		g.syncProgressMu.Lock()
-		g.syncProgress.Running = false
-		g.syncProgress.Fase = ""
-		g.syncProgressMu.Unlock()
-	}()
-
+	if _, err := src.Token(); err != nil {
+		return nil, err
+	}
 	svc, err := g.newGmailSvc()
 	if err != nil {
-		log("error", "Error autenticando Gmail: "+err.Error())
-		return result
+		return nil, err
 	}
+	return &gmailSource{g: g, svc: svc}, nil
+}
 
-	query := g.buildGmailQuery(opts)
-	log("info", fmt.Sprintf("Modo: %s — recolectando IDs de mensajes…", opts.Modo))
+// SincronizarFacturas runs a full historical sync. Kept for backward compat.
+func (g *GmailService) SincronizarFacturas() (GmailSyncProgress, error) {
+	return g.SincronizarConOpciones(SyncOptions{Modo: "completo"})
+}
 
-	// ── Phase 1: collect all message IDs across all pages ─────────────────────
-	var allIDs []string
-	var pageToken string
-	for {
-		call := svc.Users.Messages.List("me").Q(query).MaxResults(500)
-		if pageToken != "" {
-			call = call.PageToken(pageToken)
+// SincronizarConOpciones starts a sync in the background and returns its
+// initial state immediately. It keeps running on the server if the browser is
+// closed; the UI re-attaches through GetGmailSyncProgress. Returns
+// ErrSyncEnCurso (plus the running state) if a sync is already in progress.
+//
+// Events: "gmail:sync:start", "gmail:sync:log" (per line), "gmail:sync:result" (once).
+func (g *GmailService) SincronizarConOpciones(opts SyncOptions) (GmailSyncProgress, error) {
+	if err := ValidateSyncOptions(opts); err != nil {
+		return g.sync.Snapshot(), err
+	}
+	if st := g.EstadoAuth(); !st.Authenticated {
+		if st.AuthError != "" {
+			return g.sync.Snapshot(), errors.New(st.AuthError)
 		}
-		resp, err := call.Do()
+		return g.sync.Snapshot(), fmt.Errorf("Gmail no está conectado")
+	}
+	return g.sync.Start(opts, "manual", g.newSource)
+}
+
+// CancelarSync stops the running sync (invoices already imported are kept).
+func (g *GmailService) CancelarSync() bool { return g.sync.Cancel() }
+
+// buildGmailQuery converts SyncOptions into a Gmail search query string.
+// Dates use epoch seconds: Gmail interprets "after:YYYY/MM/DD" in Pacific
+// time, while epoch values are exact, so local-day windows are not shifted.
+func (g *GmailService) buildGmailQuery(opts SyncOptions) string {
+	q := "has:attachment filename:zip"
+	from, to := syncWindow(opts, time.Now())
+	if !from.IsZero() {
+		q += fmt.Sprintf(" after:%d", from.Unix()-1) // after: is exclusive
+	}
+	if !to.IsZero() {
+		q += fmt.Sprintf(" before:%d", to.Unix())
+	}
+	return q
+}
+
+// ── Gmail mail source ─────────────────────────────────────────────────────────
+
+type gmailSource struct {
+	g   *GmailService
+	svc *gmail.Service
+}
+
+func (s *gmailSource) ListMessages(ctx context.Context, opts SyncOptions, onFound func(int)) ([]mailMessageRef, error) {
+	query := s.g.buildGmailQuery(opts)
+	var refs []mailMessageRef
+	seen := map[string]bool{}
+	pageToken := ""
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var resp *gmail.ListMessagesResponse
+		err := withRetry(ctx, func() error {
+			call := s.svc.Users.Messages.List("me").Q(query).MaxResults(500).Context(ctx)
+			if pageToken != "" {
+				call = call.PageToken(pageToken)
+			}
+			var e error
+			resp, e = call.Do()
+			return e
+		})
 		if err != nil {
-			log("error", "Error listando mensajes: "+err.Error())
-			result.Errores = append(result.Errores, err.Error())
-			return result
+			return nil, fmt.Errorf("listando mensajes: %w", err)
 		}
 		for _, m := range resp.Messages {
-			allIDs = append(allIDs, m.Id)
+			if !seen[m.Id] {
+				seen[m.Id] = true
+				refs = append(refs, mailMessageRef{ID: m.Id})
+			}
 		}
-		// Update live count so frontend can show "encontrados: N" while collecting.
-		g.syncProgressMu.Lock()
-		g.syncProgress.Total = len(allIDs)
-		g.syncProgressMu.Unlock()
-
+		onFound(len(refs))
 		if resp.NextPageToken == "" {
-			break
+			return refs, nil
 		}
 		pageToken = resp.NextPageToken
 	}
-
-	if len(allIDs) == 0 {
-		log("warn", "Sin facturas con adjunto ZIP en el rango seleccionado")
-		return result
-	}
-
-	result.Total = len(allIDs)
-	log("info", fmt.Sprintf("%d mensajes encontrados — procesando con %d workers…", len(allIDs), gmailSyncWorkers))
-
-	g.syncProgressMu.Lock()
-	g.syncProgress.Fase = "procesando"
-	g.syncProgressMu.Unlock()
-
-	// ── Phase 2: parallel worker pool ─────────────────────────────────────────
-	jobs := make(chan string, len(allIDs))
-	resultCh := make(chan msgProcessResult, gmailSyncWorkers*4)
-
-	var wg sync.WaitGroup
-	for i := 0; i < gmailSyncWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for msgID := range jobs {
-				resultCh <- g.procesarMensaje(svc, msgID)
-			}
-		}()
-	}
-
-	// Feed all IDs (non-blocking — channel is pre-sized).
-	for _, id := range allIDs {
-		jobs <- id
-	}
-	close(jobs)
-
-	// Close result channel once all workers finish.
-	go func() { wg.Wait(); close(resultCh) }()
-
-	// Collect results and update in-memory progress as each message finishes.
-	for mr := range resultCh {
-		result.Nuevas += mr.nuevas
-		result.Duplicadas += mr.duplicadas
-		if mr.errMsg != "" {
-			result.Errores = append(result.Errores, mr.errMsg)
-			log("error", fmt.Sprintf("✗ %s", mr.errMsg))
-		}
-		logMu.Lock()
-		result.Log = append(result.Log, mr.logs...)
-		logMu.Unlock()
-
-		g.syncProgressMu.Lock()
-		g.syncProgress.Procesados++
-		g.syncProgress.Nuevas = result.Nuevas
-		g.syncProgress.Duplicadas = result.Duplicadas
-		g.syncProgress.Errores = len(result.Errores)
-		if mr.ultimoNro != "" {
-			g.syncProgress.UltimoNro = mr.ultimoNro
-		}
-		g.syncProgressMu.Unlock()
-	}
-
-	log("ok", fmt.Sprintf(
-		"Listo — %d revisados · %d nuevas · %d duplicadas · %d errores",
-		result.Total, result.Nuevas, result.Duplicadas, len(result.Errores),
-	))
-
-	if result.Nuevas > 0 {
-		if n, err := g.db.SincronizarProveedoresDesdeFacturas(); err == nil && n > 0 {
-			log("info", fmt.Sprintf("Proveedores: %d registros actualizados", n))
-		}
-	}
-
-	return result
 }
 
-// buildGmailQuery converts SyncOptions into a Gmail search query string.
-func (g *GmailService) buildGmailQuery(opts SyncOptions) string {
-	base := "has:attachment filename:zip"
-	now := time.Now().In(time.Local)
-
-	switch opts.Modo {
-	case "hoy":
-		d := now.Format("2006/01/02")
-		return fmt.Sprintf("%s after:%s", base, d)
-	case "semana":
-		d := now.AddDate(0, 0, -7).Format("2006/01/02")
-		return fmt.Sprintf("%s after:%s", base, d)
-	case "mes":
-		d := now.AddDate(0, -1, 0).Format("2006/01/02")
-		return fmt.Sprintf("%s after:%s", base, d)
-	case "rango":
-		q := base
-		if opts.Desde != "" {
-			q += " after:" + strings.ReplaceAll(opts.Desde, "-", "/")
-		}
-		if opts.Hasta != "" {
-			// Gmail "before:" is exclusive, add one day
-			if t, err := time.ParseInLocation("2006-01-02", opts.Hasta, time.Local); err == nil {
-				q += " before:" + t.AddDate(0, 0, 1).Format("2006/01/02")
-			}
-		}
-		return q
-	default: // "completo"
-		return base
-	}
-}
-
-// procesarMensaje fetches, unzips, parses XML+PDF and saves one Gmail message.
-// Designed to be called concurrently from the worker pool — writes no shared state.
-func (g *GmailService) procesarMensaje(svc *gmail.Service, messageID string) (mr msgProcessResult) {
-	emit := func(nivel, msg string) {
-		mr.logs = append(mr.logs, SyncLogEntry{
-			Nivel:   nivel,
-			Mensaje: msg,
-			Ts:      time.Now().Format("15:04:05"),
-		})
-	}
-
-	msg, err := svc.Users.Messages.Get("me", messageID).Format("full").Do()
+// ProcessMessage fetches one message, downloads EVERY .zip attachment (also
+// those nested in multipart/alternative or forwarded parts) and imports the
+// DIAN documents they contain.
+func (s *gmailSource) ProcessMessage(ctx context.Context, ref mailMessageRef) (mr msgProcessResult) {
+	var msg *gmail.Message
+	err := withRetry(ctx, func() error {
+		var e error
+		msg, e = s.svc.Users.Messages.Get("me", ref.ID).Format("full").Context(ctx).Do()
+		return e
+	})
 	if err != nil {
-		mr.errMsg = fmt.Sprintf("get message: %v", err)
+		if isReauthError(err) {
+			mr.fatal = err
+			return
+		}
+		if isNotFound(err) { // deleted between listing and fetching
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		mr.errMsg = fmt.Sprintf("leer mensaje %s: %v", ref.ID, err)
 		return
 	}
 
 	subject := ""
-	for _, h := range msg.Payload.Headers {
-		if h.Name == "Subject" {
-			subject = h.Value
-			break
+	if msg.Payload != nil {
+		for _, h := range msg.Payload.Headers {
+			if strings.EqualFold(h.Name, "Subject") {
+				subject = h.Value
+				break
+			}
 		}
 	}
 
-	zipData, err := g.extractZipAttachment(svc, msg)
-	if err != nil {
-		// Not a DIAN invoice email — silently skip.
-		return
+	parts := collectZipParts(msg.Payload)
+	if len(parts) == 0 {
+		return // not a DIAN invoice email — silently skip
 	}
 
-	// emit() has been appending to mr.logs via the closure. procesarZipContenido
-	// writes only via emit (never mr.logs directly), so carry our accumulated
-	// logs onto its result — otherwise `return procesarZipContenido(...)` would
-	// overwrite the named-return mr and drop every log line.
-	result := procesarZipContenido(g.db, zipData, "gmail:"+messageID, subject, emit)
-	result.logs = mr.logs
-	return result
+	emit := func(nivel, m string) {
+		mr.logs = append(mr.logs, SyncLogEntry{Nivel: nivel, Mensaje: m, Ts: time.Now().Format("15:04:05")})
+	}
+	var errs []string
+	for _, part := range parts {
+		data, err := s.downloadPart(ctx, msg.Id, part)
+		if err != nil {
+			if isReauthError(err) {
+				mr.fatal = err
+				return
+			}
+			if ctx.Err() != nil {
+				return
+			}
+			errs = append(errs, fmt.Sprintf("descargar %s (%s): %v", part.Filename, subject, err))
+			continue
+		}
+		r := procesarZipContenido(s.g.db, data, "gmail:"+msg.Id, subject, emit)
+		mr.nuevas += r.nuevas
+		mr.duplicadas += r.duplicadas
+		if r.ultimoNro != "" {
+			mr.ultimoNro = r.ultimoNro
+		}
+		if r.errMsg != "" {
+			errs = append(errs, r.errMsg)
+		}
+	}
+	mr.errMsg = strings.Join(errs, "; ")
+	return
+}
+
+// downloadPart downloads one attachment part (inline data or attachment ID).
+func (s *gmailSource) downloadPart(ctx context.Context, messageID string, part *gmail.MessagePart) ([]byte, error) {
+	if part.Body == nil {
+		return nil, fmt.Errorf("adjunto sin contenido")
+	}
+	if part.Body.Size > maxMailAttachmentSize {
+		return nil, fmt.Errorf("adjunto demasiado grande (%d MB)", part.Body.Size>>20)
+	}
+	if part.Body.Data != "" {
+		return decodeBase64URL(part.Body.Data)
+	}
+	if part.Body.AttachmentId == "" {
+		return nil, fmt.Errorf("adjunto sin datos ni ID")
+	}
+	var att *gmail.MessagePartBody
+	err := withRetry(ctx, func() error {
+		var e error
+		att, e = s.svc.Users.Messages.Attachments.Get("me", messageID, part.Body.AttachmentId).Context(ctx).Do()
+		return e
+	})
+	if err != nil {
+		return nil, err
+	}
+	return decodeBase64URL(att.Data)
+}
+
+// downloadAttachmentPart downloads one attachment part (used by the PDF
+// enrichment job).
+func (g *GmailService) downloadAttachmentPart(svc *gmail.Service, messageID string, part *gmail.MessagePart) ([]byte, error) {
+	return (&gmailSource{g: g, svc: svc}).downloadPart(context.Background(), messageID, part)
+}
+
+// collectZipParts walks the MIME tree and returns every .zip attachment part.
+func collectZipParts(p *gmail.MessagePart) []*gmail.MessagePart {
+	if p == nil {
+		return nil
+	}
+	var out []*gmail.MessagePart
+	name := strings.ToLower(p.Filename)
+	isZip := strings.HasSuffix(name, ".zip") ||
+		(name == "" && strings.Contains(strings.ToLower(p.MimeType), "zip"))
+	if isZip && p.Body != nil && (p.Body.AttachmentId != "" || p.Body.Data != "") {
+		out = append(out, p)
+	}
+	for _, child := range p.Parts {
+		out = append(out, collectZipParts(child)...)
+	}
+	return out
+}
+
+// decodeBase64URL decodes Gmail's base64url data (padded or not).
+func decodeBase64URL(s string) ([]byte, error) {
+	if b, err := base64.URLEncoding.DecodeString(s); err == nil {
+		return b, nil
+	}
+	return base64.RawURLEncoding.DecodeString(strings.TrimRight(s, "="))
+}
+
+func isNotFound(err error) bool {
+	var ge *googleapi.Error
+	if errors.As(err, &ge) && ge.Code == http.StatusNotFound {
+		return true
+	}
+	var he *httpStatusError
+	return errors.As(err, &he) && he.Status == http.StatusNotFound
 }
 
 // procesarZipContenido processes a ZIP attachment containing DIAN electronic
@@ -663,7 +610,11 @@ func procesarZipContenido(
 	emit("info", fmt.Sprintf("→ ZIP: %s", subject))
 
 	unzipped, err := processor.UnzipInMemoryAll(zipData)
-	if err != nil || len(unzipped.XMLFiles) == 0 {
+	if err != nil {
+		emit("warn", fmt.Sprintf("  ZIP inválido (%v): %s", err, subject))
+		return
+	}
+	if len(unzipped.XMLFiles) == 0 {
 		emit("warn", fmt.Sprintf("  ZIP sin XML válido: %s", subject))
 		return
 	}
@@ -711,7 +662,15 @@ func procesarZipContenido(
 		emit("info", fmt.Sprintf("  ↳ %s [%s] cufe=%.16s… msg=%.16s…",
 			sample.InvoiceID, tipoLabel, cufe, messageID))
 
-		exists, dupInfo, _ := db.ExisteFacturaCompraConDetalle(messageID, cufe)
+		exists, dupInfo, err := db.ExisteFacturaCompraConDetalle(messageID, cufe, sample.InvoiceID, sample.SupplierNIT, sample.DocumentType)
+		if err != nil {
+			msg := fmt.Sprintf("verificar duplicado %s: %v", sample.InvoiceID, err)
+			if mr.errMsg != "" {
+				mr.errMsg += "; "
+			}
+			mr.errMsg += msg
+			continue
+		}
 		if exists {
 			mr.duplicadas++
 			emit("warn", fmt.Sprintf("  ⚑ duplicado %s — %s", sample.InvoiceID, dupInfo))
@@ -755,8 +714,19 @@ func procesarZipContenido(
 		factura.IVA = totalIVA
 
 		if err := db.GuardarFacturaCompra(factura); err != nil {
-			mr.errMsg = fmt.Sprintf("guardar factura %s: %v", sample.InvoiceID, err)
-			return
+			if errors.Is(err, ErrFacturaCompraDuplicada) {
+				// Saved concurrently by another run/worker between the check and the insert.
+				mr.duplicadas++
+				emit("warn", fmt.Sprintf("  ⚑ duplicado %s (guardado en paralelo)", sample.InvoiceID))
+				continue
+			}
+			// Keep going: one bad document must not hide the others in the ZIP.
+			msg := fmt.Sprintf("guardar factura %s: %v", sample.InvoiceID, err)
+			if mr.errMsg != "" {
+				mr.errMsg += "; "
+			}
+			mr.errMsg += msg
+			continue
 		}
 		_ = db.UpsertProveedorPorNIT(sample.SupplierNIT, sample.SupplierName)
 		mr.nuevas++
@@ -767,47 +737,6 @@ func procesarZipContenido(
 		))
 	}
 	return
-}
-
-func (g *GmailService) extractZipAttachment(svc *gmail.Service, msg *gmail.Message) ([]byte, error) {
-	var lastErr error
-	for _, part := range msg.Payload.Parts {
-		if !strings.HasSuffix(strings.ToLower(part.Filename), ".zip") || part.Body == nil {
-			continue
-		}
-		data, err := g.downloadAttachmentPart(svc, msg.Id, part)
-		if err == nil && len(data) > 0 {
-			return data, nil
-		}
-		if err != nil {
-			lastErr = err
-		}
-	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("error descargando ZIP: %w", lastErr)
-	}
-	return nil, fmt.Errorf("no ZIP attachment")
-}
-
-// downloadAttachmentPart downloads a single Gmail message part (attachment).
-// It handles both inline base64 data and remote attachment IDs.
-func (g *GmailService) downloadAttachmentPart(
-	svc *gmail.Service, messageID string, part *gmail.MessagePart,
-) ([]byte, error) {
-	if part.Body == nil {
-		return nil, fmt.Errorf("no body")
-	}
-	if len(part.Body.Data) > 0 {
-		return base64.URLEncoding.DecodeString(part.Body.Data)
-	}
-	if part.Body.AttachmentId != "" {
-		att, err := svc.Users.Messages.Attachments.Get("me", messageID, part.Body.AttachmentId).Do()
-		if err != nil {
-			return nil, err
-		}
-		return base64.URLEncoding.DecodeString(att.Data)
-	}
-	return nil, fmt.Errorf("no data and no attachment ID")
 }
 
 // emitSyncLog emits a single log entry on the "gmail:sync:log" Wails event.
@@ -837,7 +766,6 @@ func tipoDocumentoLabel(tipo string) string {
 		return tipo
 	}
 }
-
 
 // ObtenerFacturasCompra returns a paginated list of purchase invoices for the frontend.
 func (g *GmailService) ObtenerFacturasCompra(page, pageSize int, busqueda, sortField, sortDir string) (FacturasCompraResponse, error) {
@@ -923,5 +851,9 @@ func (g *GmailService) GuardarCredenciales(jsonContent string) error {
 	if err := os.MkdirAll(g.configDir, 0o700); err != nil {
 		return fmt.Errorf("crear directorio de configuración: %w", err)
 	}
-	return os.WriteFile(g.credPath(), []byte(jsonContent), 0o600)
+	if err := os.WriteFile(g.credPath(), []byte(jsonContent), 0o600); err != nil {
+		return err
+	}
+	g.tokens.Reset() // the cached token source was built with the old client
+	return nil
 }

@@ -76,6 +76,8 @@ func main() {
 	<-quit
 
 	log.Println("Apagando servidor...")
+	gmailSvc.Shutdown()
+	outlookSvc.Shutdown()
 	bancolombiasSvc.Shutdown()
 	driveSvc.Shutdown()
 	db.Close()

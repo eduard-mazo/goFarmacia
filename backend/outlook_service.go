@@ -4,12 +4,14 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,27 +26,24 @@ const (
 	graphBaseURL           = "https://graph.microsoft.com/v1.0"
 	outlookAutoSyncPeriod  = 30 * time.Minute
 	outlookAutoSyncSetting = "outlook.autoSync"
+	outlookAuthErrSetting  = "outlook.authError"
 )
 
 // OutlookService handles Microsoft OAuth2 auth and DIAN electronic invoice
-// synchronization via Microsoft Graph API (Outlook mail).
+// synchronization via Microsoft Graph API (Outlook mail). The sync engine
+// (runner, auto-sync daemon, dedup) is shared with Gmail — see mail_sync.go.
 type OutlookService struct {
-	db             *Db
-	configDir      string
-	syncProgress   GmailSyncProgress // reuse same progress struct
-	syncProgressMu sync.Mutex
+	db        *Db
+	configDir string
+	tokens    *tokenStore
+	sync      *mailSyncRunner
+	auto      *autoSyncDaemon
 
-	// Auto-sync daemon
-	autoMu   sync.Mutex
-	autoSync bool
-	ticker   *time.Ticker
-	done     chan struct{}
-	lastSync time.Time
-	nextSync time.Time
+	authMu  sync.Mutex
+	authErr string
 }
 
 // OutlookCredentials holds Azure AD app registration fields.
-// Accepts both camelCase (Azure portal style) and snake_case keys.
 type OutlookCredentials struct {
 	ClientID     string `json:"clientId"`
 	ClientSecret string `json:"clientSecret"`
@@ -59,152 +58,80 @@ type OutlookCredencialesInfo struct {
 	TenantID string `json:"TenantID"`
 }
 
+// OutlookAutoSyncState reports the auto-sync daemon state to the frontend.
+type OutlookAutoSyncState = GmailAutoSyncState
+
 // NewOutlookService creates the service.
 func NewOutlookService(db *Db) *OutlookService {
 	home, _ := os.UserHomeDir()
-	return &OutlookService{
+	dir := filepath.Join(home, ".config", "goFarmacia")
+	o := &OutlookService{
 		db:        db,
-		configDir: filepath.Join(home, ".config", "goFarmacia"),
-		done:      make(chan struct{}),
+		configDir: dir,
+		tokens:    newTokenStore(filepath.Join(dir, "outlook_token.json")),
+		sync:      newMailSyncRunner("outlook", "Microsoft", db, outlookSyncWorkers),
 	}
+	o.sync.onReauth = o.setAuthError
+	o.auto = &autoSyncDaemon{
+		settingKey: outlookAutoSyncSetting,
+		period:     outlookAutoSyncPeriod,
+		db:         db,
+		canRun:     func() bool { return o.EstadoAuth().Authenticated },
+		runOnce:    o.runAutoSync,
+	}
+	return o
 }
 
 // Startup initialises the service (idempotent).
 func (o *OutlookService) Startup(_ context.Context) {
 	_ = os.MkdirAll(o.configDir, 0o700)
-
-	// Restore auto-sync daemon state from persisted setting.
-	if val, err := o.db.GetSetting(outlookAutoSyncSetting); err == nil && val == "true" {
-		o.autoMu.Lock()
-		o.autoSync = true
-		o.autoMu.Unlock()
-		if o.EstadoAuth().Authenticated {
-			o.startAutoTicker()
-		}
+	if v, err := o.db.GetSetting(outlookAuthErrSetting); err == nil {
+		o.authMu.Lock()
+		o.authErr = v
+		o.authMu.Unlock()
 	}
+	o.sync.restore()
+	o.auto.restore(90 * time.Second) // staggered from Gmail's catch-up
 }
 
-// Shutdown stops the background ticker.
+// Shutdown stops the background daemon and cancels a running sync.
 func (o *OutlookService) Shutdown() {
-	o.autoMu.Lock()
-	defer o.autoMu.Unlock()
-	if o.ticker != nil {
-		o.ticker.Stop()
-		o.ticker = nil
-	}
-	select {
-	case <-o.done:
-	default:
-		close(o.done)
-	}
-}
-
-// OutlookAutoSyncState reports the auto-sync daemon state to the frontend.
-type OutlookAutoSyncState struct {
-	Enabled       bool   `json:"enabled"`
-	Running       bool   `json:"running"`
-	Authenticated bool   `json:"authenticated"`
-	NextSync      string `json:"nextSync"`
-	LastSync      string `json:"lastSync"`
+	o.auto.halt()
+	o.sync.Cancel()
 }
 
 // GetAutoSync returns the current auto-sync daemon state.
 func (o *OutlookService) GetAutoSync() OutlookAutoSyncState {
-	o.autoMu.Lock()
-	defer o.autoMu.Unlock()
+	enabled, looping, next := o.auto.status()
 	state := OutlookAutoSyncState{
-		Enabled:       o.autoSync,
-		Running:       o.ticker != nil,
+		Enabled:       enabled,
+		Running:       looping,
 		Authenticated: o.EstadoAuth().Authenticated,
+		SyncEnCurso:   o.sync.IsRunning(),
 	}
-	if !o.nextSync.IsZero() && o.autoSync {
-		state.NextSync = o.nextSync.Format(time.RFC3339)
+	if enabled && !next.IsZero() {
+		state.NextSync = next.Format(time.RFC3339)
 	}
-	if !o.lastSync.IsZero() {
-		state.LastSync = o.lastSync.Format(time.RFC3339)
+	if t := o.sync.LastFinished(); !t.IsZero() {
+		state.LastSync = t.Format(time.RFC3339)
 	}
 	return state
 }
 
-// SetAutoSync enables or disables the background sync ticker and persists it.
-func (o *OutlookService) SetAutoSync(enabled bool) {
-	o.autoMu.Lock()
-	o.autoSync = enabled
-	if !enabled && o.ticker != nil {
-		o.ticker.Stop()
-		o.ticker = nil
-		// Signal the running goroutine to exit (see matching comment in
-		// GmailService.SetAutoSync): ticker.Stop does not close ticker.C, so
-		// without this close() the goroutine leaks on every toggle.
-		select {
-		case <-o.done:
-		default:
-			close(o.done)
-		}
-	}
-	shouldStart := enabled && o.ticker == nil
-	o.autoMu.Unlock()
+// SetAutoSync enables or disables the background sync and persists it.
+func (o *OutlookService) SetAutoSync(enabled bool) { o.auto.setEnabled(enabled) }
 
-	val := "false"
-	if enabled {
-		val = "true"
+func (o *OutlookService) runAutoSync() {
+	opts := incrementalOptions(o.sync.LastSuccess())
+	if _, err := o.sync.Run(opts, "auto", o.newSource); err != nil && !errors.Is(err, ErrSyncEnCurso) {
+		o.db.Log.Warnf("[Outlook auto-sync] %v", err)
 	}
-	_ = o.db.SetSetting(outlookAutoSyncSetting, val)
-
-	if shouldStart && o.EstadoAuth().Authenticated {
-		o.startAutoTicker()
-	}
-}
-
-func (o *OutlookService) startAutoTicker() {
-	o.autoMu.Lock()
-	if o.ticker != nil {
-		o.autoMu.Unlock()
-		return
-	}
-	select {
-	case <-o.done:
-		o.done = make(chan struct{})
-	default:
-	}
-	o.ticker = time.NewTicker(outlookAutoSyncPeriod)
-	o.nextSync = time.Now().Add(outlookAutoSyncPeriod)
-	done := o.done
-	ticker := o.ticker
-	o.autoMu.Unlock()
-
-	go func() {
-		for {
-			select {
-			case <-done:
-				return
-			case <-ticker.C:
-				o.autoMu.Lock()
-				enabled := o.autoSync
-				o.autoMu.Unlock()
-				if !enabled {
-					continue
-				}
-				if !o.EstadoAuth().Authenticated {
-					continue
-				}
-				result := o.ejecutarSync(SyncOptions{Modo: "hoy"})
-				o.autoMu.Lock()
-				o.lastSync = time.Now()
-				o.nextSync = time.Now().Add(outlookAutoSyncPeriod)
-				o.autoMu.Unlock()
-				EventBus.Emit("outlook:sync:result", result)
-			}
-		}
-	}()
 }
 
 func (o *OutlookService) credPath() string {
 	return filepath.Join(o.configDir, "outlook_credentials.json")
 }
-func (o *OutlookService) tokenPath() string {
-	return filepath.Join(o.configDir, "outlook_token.json")
-}
+func (o *OutlookService) tokenPath() string { return o.tokens.path }
 
 // ─── Credentials management ─────────────────────────────────────────────────
 
@@ -251,8 +178,11 @@ func (o *OutlookService) GuardarCredenciales(jsonContent string) error {
 	if creds.TenantID == "" {
 		creds.TenantID = "common"
 	}
-	data, _ := json.MarshalIndent(creds, "", "  ")
-	return os.WriteFile(o.credPath(), data, 0o600)
+	if err := writeJSONAtomic(o.credPath(), creds); err != nil {
+		return err
+	}
+	o.tokens.Reset()
+	return nil
 }
 
 // ─── OAuth2 ──────────────────────────────────────────────────────────────────
@@ -273,19 +203,38 @@ func (o *OutlookService) oauth2Config() (*oauth2.Config, error) {
 			AuthURL:  fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/authorize", tenant),
 			TokenURL: fmt.Sprintf("https://login.microsoftonline.com/%s/oauth2/v2.0/token", tenant),
 		},
+		// offline_access is what makes Microsoft return a refresh token.
 		Scopes:      []string{"https://graph.microsoft.com/Mail.Read", "offline_access"},
 		RedirectURL: fmt.Sprintf("http://localhost:%d%s", outlookCallbackPort, outlookCallbackPath),
 	}, nil
 }
 
-// EstadoAuth reports whether credentials and token are present.
+// EstadoAuth reports whether credentials and a usable token are present.
 func (o *OutlookService) EstadoAuth() GmailAuthStatus {
 	_, credErr := os.Stat(o.credPath())
-	_, tokErr := os.Stat(o.tokenPath())
+	tokOK := o.tokens.Exists()
+	o.authMu.Lock()
+	authErr := o.authErr
+	o.authMu.Unlock()
 	return GmailAuthStatus{
-		Authenticated: credErr == nil && tokErr == nil,
+		Authenticated: credErr == nil && tokOK && authErr == "",
 		CredPresent:   credErr == nil,
+		TokenPresent:  tokOK,
 		ConfigDir:     o.configDir,
+		AuthError:     authErr,
+	}
+}
+
+func (o *OutlookService) setAuthError(msg string) {
+	o.authMu.Lock()
+	o.authErr = msg
+	o.authMu.Unlock()
+	_ = o.db.SetSetting(outlookAuthErrSetting, msg)
+	o.tokens.Reset()
+	if msg != "" {
+		o.auto.halt()
+		o.db.Log.Warnf("[Outlook] re-autenticación requerida: %s", msg)
+		EventBus.Emit("outlook:auth:error", msg)
 	}
 }
 
@@ -295,245 +244,98 @@ func (o *OutlookService) IniciarOAuth2() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	authURL := cfg.AuthCodeURL("state-token",
+	state := newOAuthState()
+	authURL := cfg.AuthCodeURL(state,
 		oauth2.AccessTypeOffline,
 		oauth2.SetAuthURLParam("prompt", "select_account"),
 	)
-	go o.startCallbackServer(cfg)
+	go func() {
+		err := serveOAuthCallback(outlookCallbackPort, outlookCallbackPath, state,
+			oauthSuccessPage("Microsoft autenticado correctamente", "Puedes cerrar esta pestaña y volver a la aplicación."),
+			func(code string) error { return o.completarOAuth(cfg, code) })
+		if err != nil {
+			o.db.Log.Errorf("[Outlook OAuth] servidor de callback: %v", err)
+		}
+	}()
 	return authURL, nil
+}
+
+func (o *OutlookService) completarOAuth(cfg *oauth2.Config, code string) error {
+	ctx, cancel := context.WithTimeout(oauthHTTPContext(), 30*time.Second)
+	defer cancel()
+	tok, err := cfg.Exchange(ctx, code)
+	if err != nil {
+		return fmt.Errorf("intercambio de código: %w", err)
+	}
+	if tok.RefreshToken == "" {
+		return fmt.Errorf("Microsoft no devolvió un refresh_token — verifica que la app tenga el permiso offline_access")
+	}
+	if err := o.tokens.Save(tok); err != nil {
+		return fmt.Errorf("guardar token: %w", err)
+	}
+	o.setAuthError("")
+	o.auto.ensure(10 * time.Second)
+	EventBus.Emit("outlook:auth:ok", nil)
+	return nil
 }
 
 // RevocarAuth deletes the saved token.
 func (o *OutlookService) RevocarAuth() error {
-	o.autoMu.Lock()
-	if o.ticker != nil {
-		o.ticker.Stop()
-		o.ticker = nil
-		select {
-		case <-o.done:
-		default:
-			close(o.done)
-		}
+	o.auto.halt()
+	o.sync.Cancel()
+	if err := o.tokens.Remove(); err != nil {
+		return err
 	}
-	o.autoMu.Unlock()
-	return os.Remove(o.tokenPath())
-}
-
-func (o *OutlookService) startCallbackServer(cfg *oauth2.Config) {
-	mux := http.NewServeMux()
-	srv := &http.Server{Addr: fmt.Sprintf(":%d", outlookCallbackPort), Handler: mux}
-
-	mux.HandleFunc(outlookCallbackPath, func(w http.ResponseWriter, r *http.Request) {
-		code := r.URL.Query().Get("code")
-		if code == "" {
-			http.Error(w, "No code received", http.StatusBadRequest)
-			return
-		}
-		tok, err := cfg.Exchange(context.Background(), code)
-		if err != nil {
-			http.Error(w, "Token exchange failed: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		_ = o.saveToken(tok)
-		// If auto-sync was enabled before token existed, start ticker now.
-		o.autoMu.Lock()
-		shouldStart := o.autoSync && o.ticker == nil
-		o.autoMu.Unlock()
-		if shouldStart {
-			o.startAutoTicker()
-		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		fmt.Fprint(w, `<!DOCTYPE html><html><body style="font-family:sans-serif;text-align:center;padding:3rem">
-			<h2>Microsoft autenticado correctamente</h2>
-			<p>Puedes cerrar esta pestaña y volver a la aplicación.</p>
-			<script>setTimeout(()=>window.close(),2000)</script></body></html>`)
-		go func() {
-			time.Sleep(2 * time.Second)
-			_ = srv.Shutdown(context.Background())
-		}()
-	})
-
-	_ = srv.ListenAndServe()
-}
-
-func (o *OutlookService) saveToken(tok *oauth2.Token) error {
-	data, _ := json.MarshalIndent(tok, "", "  ")
-	return os.WriteFile(o.tokenPath(), data, 0o600)
-}
-
-func (o *OutlookService) httpClient() (*http.Client, error) {
-	cfg, err := o.oauth2Config()
-	if err != nil {
-		return nil, err
-	}
-	f, err := os.Open(o.tokenPath())
-	if err != nil {
-		return nil, fmt.Errorf("no autenticado — ejecuta IniciarOAuth2 primero")
-	}
-	defer f.Close()
-	tok := &oauth2.Token{}
-	if err := json.NewDecoder(f).Decode(tok); err != nil {
-		return nil, fmt.Errorf("token inválido: %w", err)
-	}
-	src := &savingTokenSource{
-		inner: cfg.TokenSource(context.Background(), tok),
-		last:  tok.AccessToken,
-		save:  o.saveToken,
-	}
-	return oauth2.NewClient(context.Background(), src), nil
+	o.setAuthError("")
+	return nil
 }
 
 // ─── Sync ────────────────────────────────────────────────────────────────────
 
-// GetOutlookSyncProgress returns the current sync state (polled by frontend).
-func (o *OutlookService) GetOutlookSyncProgress() GmailSyncProgress {
-	o.syncProgressMu.Lock()
-	defer o.syncProgressMu.Unlock()
-	return o.syncProgress
+// GetOutlookSyncProgress returns the state of the current (or last) sync run.
+func (o *OutlookService) GetOutlookSyncProgress() GmailSyncProgress { return o.sync.Snapshot() }
+
+// SincronizarConOpciones starts a sync in the background (see the Gmail
+// equivalent): it survives the browser being closed; ErrSyncEnCurso if busy.
+func (o *OutlookService) SincronizarConOpciones(opts SyncOptions) (GmailSyncProgress, error) {
+	if err := ValidateSyncOptions(opts); err != nil {
+		return o.sync.Snapshot(), err
+	}
+	if st := o.EstadoAuth(); !st.Authenticated {
+		if st.AuthError != "" {
+			return o.sync.Snapshot(), errors.New(st.AuthError)
+		}
+		return o.sync.Snapshot(), fmt.Errorf("Microsoft no está conectado")
+	}
+	return o.sync.Start(opts, "manual", o.newSource)
 }
 
-// SincronizarConOpciones starts Outlook sync in a background goroutine.
-func (o *OutlookService) SincronizarConOpciones(opts SyncOptions) {
-	go func() {
-		result := o.ejecutarSync(opts)
-		EventBus.Emit("outlook:sync:result", result)
-	}()
-}
+// CancelarSync stops the running sync (invoices already imported are kept).
+func (o *OutlookService) CancelarSync() bool { return o.sync.Cancel() }
 
-func (o *OutlookService) ejecutarSync(opts SyncOptions) SyncResult {
-	result := SyncResult{Errores: []string{}, Log: []SyncLogEntry{}}
-	var logMu sync.Mutex
-
-	// Reset in-memory progress state.
-	o.syncProgressMu.Lock()
-	o.syncProgress = GmailSyncProgress{
-		Running: true,
-		Fase:    "recolectando",
-		Log:     []SyncLogEntry{}, // Clear logs for the new run
-	}
-	o.syncProgressMu.Unlock()
-
-	log := func(nivel, msg string) {
-		entry := SyncLogEntry{
-			Nivel:   nivel,
-			Mensaje: msg,
-			Ts:      time.Now().Format("15:04:05"),
-		}
-		logMu.Lock()
-		result.Log = append(result.Log, entry)
-		logMu.Unlock()
-
-		o.syncProgressMu.Lock()
-		o.syncProgress.Log = append(o.syncProgress.Log, entry)
-		if len(o.syncProgress.Log) > 200 {
-			o.syncProgress.Log = o.syncProgress.Log[len(o.syncProgress.Log)-200:]
-		}
-		o.syncProgressMu.Unlock()
-
-		// Also emit via EventBus for real-time UI updates
-		EventBus.Emit("outlook:sync:log", entry)
-	}
-
-	defer func() {
-		o.syncProgressMu.Lock()
-		o.syncProgress.Running = false
-		o.syncProgress.Fase = ""
-		o.syncProgressMu.Unlock()
-	}()
-
-	client, err := o.httpClient()
+// newSource connects to Graph for one run, refreshing the token up front so a
+// revoked/expired refresh token is reported once and clearly.
+func (o *OutlookService) newSource() (mailSource, error) {
+	cfg, err := o.oauth2Config()
 	if err != nil {
-		log("error", "Error autenticando Microsoft: "+err.Error())
-		return result
+		return nil, err
 	}
-
-	log("info", fmt.Sprintf("Modo: %s — recolectando IDs de mensajes (Outlook)…", opts.Modo))
-
-	// ── Phase 1: collect message IDs via Microsoft Graph ──────────────────────
-	allIDs, err := o.collectMessageIDs(client, opts)
+	src, err := o.tokens.TokenSource(cfg)
 	if err != nil {
-		log("error", "Error listando mensajes: "+err.Error())
-		result.Errores = append(result.Errores, err.Error())
-		return result
+		return nil, err
 	}
-
-	o.syncProgressMu.Lock()
-	o.syncProgress.Total = len(allIDs)
-	o.syncProgressMu.Unlock()
-
-	if len(allIDs) == 0 {
-		log("warn", "Sin facturas con adjunto ZIP en el rango seleccionado")
-		return result
+	if _, err := src.Token(); err != nil {
+		return nil, err
 	}
-
-	result.Total = len(allIDs)
-	log("info", fmt.Sprintf("%d mensajes encontrados — procesando con %d workers…", len(allIDs), outlookSyncWorkers))
-
-	o.syncProgressMu.Lock()
-	o.syncProgress.Fase = "procesando"
-	o.syncProgressMu.Unlock()
-
-	// ── Phase 2: parallel worker pool ─────────────────────────────────────────
-	jobs := make(chan string, len(allIDs))
-	resultCh := make(chan msgProcessResult, outlookSyncWorkers*4)
-
-	var wg sync.WaitGroup
-	for i := 0; i < outlookSyncWorkers; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			for msgID := range jobs {
-				resultCh <- o.procesarMensaje(client, msgID)
-			}
-		}()
+	client, err := o.tokens.HTTPClient(cfg, 90*time.Second)
+	if err != nil {
+		return nil, err
 	}
-
-	for _, id := range allIDs {
-		jobs <- id
-	}
-	close(jobs)
-
-	go func() { wg.Wait(); close(resultCh) }()
-
-	for mr := range resultCh {
-		result.Nuevas += mr.nuevas
-		result.Duplicadas += mr.duplicadas
-		if mr.errMsg != "" {
-			result.Errores = append(result.Errores, mr.errMsg)
-			log("error", fmt.Sprintf("✗ %s", mr.errMsg))
-		}
-		logMu.Lock()
-		result.Log = append(result.Log, mr.logs...)
-		logMu.Unlock()
-
-		o.syncProgressMu.Lock()
-		o.syncProgress.Procesados++
-		o.syncProgress.Nuevas = result.Nuevas
-		o.syncProgress.Duplicadas = result.Duplicadas
-		o.syncProgress.Errores = len(result.Errores)
-		if mr.ultimoNro != "" {
-			o.syncProgress.UltimoNro = mr.ultimoNro
-		}
-		o.syncProgressMu.Unlock()
-	}
-
-	log("ok", fmt.Sprintf(
-		"Listo — %d revisados · %d nuevas · %d duplicadas · %d errores",
-		result.Total, result.Nuevas, result.Duplicadas, len(result.Errores),
-	))
-
-	if result.Nuevas > 0 {
-		if n, err := o.db.SincronizarProveedoresDesdeFacturas(); err == nil && n > 0 {
-			log("info", fmt.Sprintf("Proveedores: %d registros actualizados", n))
-		}
-	}
-
-	return result
+	return &graphSource{client: client, db: o.db}, nil
 }
 
-// ─── Microsoft Graph helpers ─────────────────────────────────────────────────
+// ─── Microsoft Graph mail source ─────────────────────────────────────────────
 
-// graphMessage is the subset of fields we need from a Graph message response.
 type graphMessage struct {
 	ID      string `json:"id"`
 	Subject string `json:"subject"`
@@ -544,185 +346,167 @@ type graphMessageList struct {
 	NextLink string         `json:"@odata.nextLink"`
 }
 
-// graphAttachment represents a single Graph attachment.
 type graphAttachment struct {
+	ODataType    string `json:"@odata.type"`
 	Name         string `json:"name"`
 	ContentType  string `json:"contentType"`
-	ContentBytes string `json:"contentBytes"` // base64-encoded
+	Size         int64  `json:"size"`
+	ContentBytes string `json:"contentBytes"` // base64 (file attachments only)
 }
 
 type graphAttachmentList struct {
-	Value []graphAttachment `json:"value"`
+	Value    []graphAttachment `json:"value"`
+	NextLink string            `json:"@odata.nextLink"`
 }
 
-// collectMessageIDs pages through Graph messages matching the date filter.
-func (o *OutlookService) collectMessageIDs(
-	client *http.Client, opts SyncOptions,
-) ([]string, error) {
-	filter := "hasAttachments eq true"
-	dateFilter := o.buildDateFilter(opts)
-	if dateFilter != "" {
-		filter += " and " + dateFilter
-	}
+type graphSource struct {
+	client *http.Client
+	db     *Db
+}
 
-	endpoint := fmt.Sprintf(
-		"%s/me/messages?$filter=%s&$top=100&$select=id,subject&$orderby=receivedDateTime desc",
-		graphBaseURL, url.QueryEscape(filter),
-	)
-
-	var allIDs []string
-	for endpoint != "" {
-		req, err := http.NewRequest("GET", endpoint, nil)
+// graphGetJSON performs a GET with retries (429/5xx honour Retry-After) and
+// decodes the JSON body into out.
+func (s *graphSource) graphGetJSON(ctx context.Context, endpoint string, out any) error {
+	return withRetry(ctx, func() error {
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
+			return err
+		}
+		resp, err := s.client.Do(req)
+		if err != nil {
+			return err
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			he := &httpStatusError{Status: resp.StatusCode, Body: string(body)}
+			if ra := resp.Header.Get("Retry-After"); ra != "" {
+				if secs, err := strconv.Atoi(ra); err == nil {
+					he.RetryAfter = time.Duration(secs) * time.Second
+				}
+			}
+			if resp.StatusCode == http.StatusUnauthorized {
+				// Access token rejected after a successful refresh: the grant
+				// was revoked or the account lost access.
+				return &reauthError{msg: "Microsoft rechazó el token (401): " + he.Error()}
+			}
+			return he
+		}
+		return json.NewDecoder(io.LimitReader(resp.Body, 64<<20)).Decode(out)
+	})
+}
+
+// graphMessagesFilter builds the $filter for a sync window.
+//
+// Graph requires every $orderby property to appear in $filter, FIRST and in
+// the same order — otherwise it answers 400 "InefficientFilter". So the
+// receivedDateTime clause always leads (with a 1900 lower bound when the
+// window is unbounded) and hasAttachments comes last. Times are sent in UTC:
+// formatting local (UTC-5) time with a literal "Z" shifted every window by 5 h.
+func graphMessagesFilter(opts SyncOptions, now time.Time) string {
+	from, to := syncWindow(opts, now)
+	if from.IsZero() {
+		from = time.Date(1900, 1, 1, 0, 0, 0, 0, time.UTC)
+	}
+	f := "receivedDateTime ge " + from.UTC().Format(time.RFC3339)
+	if !to.IsZero() {
+		f += " and receivedDateTime lt " + to.UTC().Format(time.RFC3339)
+	}
+	return f + " and hasAttachments eq true"
+}
+
+func (s *graphSource) ListMessages(ctx context.Context, opts SyncOptions, onFound func(int)) ([]mailMessageRef, error) {
+	q := url.Values{}
+	q.Set("$filter", graphMessagesFilter(opts, time.Now()))
+	q.Set("$orderby", "receivedDateTime desc")
+	q.Set("$select", "id,subject")
+	q.Set("$top", "100")
+	endpoint := graphBaseURL + "/me/messages?" + q.Encode()
+
+	var refs []mailMessageRef
+	seen := map[string]bool{}
+	for endpoint != "" {
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		resp, err := client.Do(req)
-		if err != nil {
-			return nil, fmt.Errorf("graph request: %w", err)
-		}
-		body, _ := io.ReadAll(resp.Body)
-		resp.Body.Close()
-		if resp.StatusCode != 200 {
-			return nil, fmt.Errorf("graph %d: %s", resp.StatusCode, string(body))
-		}
-
 		var list graphMessageList
-		if err := json.Unmarshal(body, &list); err != nil {
-			return nil, fmt.Errorf("graph decode: %w", err)
+		if err := s.graphGetJSON(ctx, endpoint, &list); err != nil {
+			return nil, fmt.Errorf("listando mensajes: %w", err)
 		}
-
 		for _, m := range list.Value {
-			allIDs = append(allIDs, m.ID)
-		}
-
-		o.syncProgressMu.Lock()
-		o.syncProgress.Total = len(allIDs)
-		o.syncProgressMu.Unlock()
-
-		endpoint = list.NextLink
-	}
-	return allIDs, nil
-}
-
-// buildDateFilter converts SyncOptions into a Microsoft Graph $filter clause.
-func (o *OutlookService) buildDateFilter(opts SyncOptions) string {
-	now := time.Now().In(time.Local)
-	iso := func(t time.Time) string { return t.Format("2006-01-02T15:04:05Z") }
-
-	switch opts.Modo {
-	case "hoy":
-		d := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.Local)
-		return fmt.Sprintf("receivedDateTime ge %s", iso(d))
-	case "semana":
-		d := now.AddDate(0, 0, -7)
-		return fmt.Sprintf("receivedDateTime ge %s", iso(d))
-	case "mes":
-		d := now.AddDate(0, -1, 0)
-		return fmt.Sprintf("receivedDateTime ge %s", iso(d))
-	case "rango":
-		parts := []string{}
-		if opts.Desde != "" {
-			parts = append(parts, fmt.Sprintf("receivedDateTime ge %sT00:00:00Z", opts.Desde))
-		}
-		if opts.Hasta != "" {
-			if t, err := time.ParseInLocation("2006-01-02", opts.Hasta, time.Local); err == nil {
-				parts = append(parts, fmt.Sprintf("receivedDateTime lt %s", iso(t.AddDate(0, 0, 1))))
+			if !seen[m.ID] {
+				seen[m.ID] = true
+				refs = append(refs, mailMessageRef{ID: m.ID, Subject: m.Subject})
 			}
 		}
-		return strings.Join(parts, " and ")
-	default: // "completo"
-		return ""
+		onFound(len(refs))
+		endpoint = list.NextLink
 	}
+	return refs, nil
 }
 
-// procesarMensaje fetches one Outlook message, extracts ZIP, and delegates
-// to the shared procesarZipContenido function.
-func (o *OutlookService) procesarMensaje(client *http.Client, messageID string) (mr msgProcessResult) {
-	emit := func(nivel, msg string) {
-		mr.logs = append(mr.logs, SyncLogEntry{
-			Nivel:   nivel,
-			Mensaje: msg,
-			Ts:      time.Now().Format("15:04:05"),
-		})
-	}
-
-	// Get message subject
-	subject, err := o.getMessageSubject(client, messageID)
+func (s *graphSource) ProcessMessage(ctx context.Context, ref mailMessageRef) (mr msgProcessResult) {
+	zips, err := s.zipAttachments(ctx, ref.ID)
 	if err != nil {
-		mr.errMsg = fmt.Sprintf("get message: %v", err)
+		if isReauthError(err) {
+			mr.fatal = err
+			return
+		}
+		if isNotFound(err) || ctx.Err() != nil {
+			return
+		}
+		mr.errMsg = fmt.Sprintf("adjuntos de %q: %v", ref.Subject, err)
 		return
 	}
-
-	// Download ZIP attachment
-	zipData, err := o.extractZipAttachment(client, messageID)
-	if err != nil {
-		// Not a DIAN invoice email — silently skip.
-		return
+	if len(zips) == 0 {
+		return // not a DIAN invoice email — silently skip
 	}
-
-	// Preserve logs appended via the emit closure — see matching comment in
-	// gmail_service.go procesarMensaje.
-	result := procesarZipContenido(o.db, zipData, "outlook:"+messageID, subject, emit)
-	result.logs = mr.logs
-	return result
-}
-
-func (o *OutlookService) getMessageSubject(client *http.Client, messageID string) (string, error) {
-	endpoint := fmt.Sprintf("%s/me/messages/%s?$select=subject", graphBaseURL, messageID)
-	resp, err := client.Do(mustReq("GET", endpoint))
-	if err != nil {
-		return "", err
+	emit := func(nivel, m string) {
+		mr.logs = append(mr.logs, SyncLogEntry{Nivel: nivel, Mensaje: m, Ts: time.Now().Format("15:04:05")})
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("graph %d: %s", resp.StatusCode, string(body))
-	}
-	var msg graphMessage
-	if err := json.NewDecoder(resp.Body).Decode(&msg); err != nil {
-		return "", err
-	}
-	return msg.Subject, nil
-}
-
-func (o *OutlookService) extractZipAttachment(client *http.Client, messageID string) ([]byte, error) {
-	endpoint := fmt.Sprintf("%s/me/messages/%s/attachments", graphBaseURL, messageID)
-	resp, err := client.Do(mustReq("GET", endpoint))
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("graph %d: %s", resp.StatusCode, string(body))
-	}
-
-	var list graphAttachmentList
-	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
-		return nil, err
-	}
-
-	var lastErr error
-	for _, att := range list.Value {
-		if !strings.HasSuffix(strings.ToLower(att.Name), ".zip") || att.ContentBytes == "" {
-			continue
+	var errs []string
+	for _, data := range zips {
+		r := procesarZipContenido(s.db, data, "outlook:"+ref.ID, ref.Subject, emit)
+		mr.nuevas += r.nuevas
+		mr.duplicadas += r.duplicadas
+		if r.ultimoNro != "" {
+			mr.ultimoNro = r.ultimoNro
 		}
-		data, err := base64.StdEncoding.DecodeString(att.ContentBytes)
-		if err == nil && len(data) > 0 {
-			return data, nil
-		}
-		if err != nil {
-			lastErr = err
+		if r.errMsg != "" {
+			errs = append(errs, r.errMsg)
 		}
 	}
-	if lastErr != nil {
-		return nil, fmt.Errorf("error decodificando ZIP: %w", lastErr)
-	}
-	return nil, fmt.Errorf("no ZIP attachment")
+	mr.errMsg = strings.Join(errs, "; ")
+	return
 }
 
-// mustReq creates a simple GET request — panics only on malformed URLs (never in practice).
-func mustReq(method, url string) *http.Request {
-	req, _ := http.NewRequest(method, url, nil)
-	return req
+// zipAttachments returns the decoded content of every .zip file attachment.
+func (s *graphSource) zipAttachments(ctx context.Context, messageID string) ([][]byte, error) {
+	endpoint := fmt.Sprintf("%s/me/messages/%s/attachments", graphBaseURL, url.PathEscape(messageID))
+	var out [][]byte
+	for endpoint != "" {
+		var list graphAttachmentList
+		if err := s.graphGetJSON(ctx, endpoint, &list); err != nil {
+			return nil, err
+		}
+		for _, att := range list.Value {
+			name := strings.ToLower(att.Name)
+			isZip := strings.HasSuffix(name, ".zip") || strings.Contains(strings.ToLower(att.ContentType), "zip")
+			if !isZip || att.ContentBytes == "" {
+				continue // not a zip, or an item/reference attachment
+			}
+			if att.Size > maxMailAttachmentSize {
+				continue
+			}
+			data, err := base64.StdEncoding.DecodeString(att.ContentBytes)
+			if err != nil {
+				return nil, fmt.Errorf("decodificando %s: %w", att.Name, err)
+			}
+			if len(data) > 0 {
+				out = append(out, data)
+			}
+		}
+		endpoint = list.NextLink
+	}
+	return out, nil
 }

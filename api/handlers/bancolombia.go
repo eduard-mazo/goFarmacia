@@ -57,7 +57,12 @@ func BancolombiaObtenerTransferencias(b *backend.BancolombiaService) echo.Handle
 			pageSize = 25
 		}
 		soloNoLeidas := c.QueryParam("soloNoLeidas") == "true"
-		res, err := b.ObtenerTransferencias(page, pageSize, soloNoLeidas, c.QueryParam("q"), c.QueryParam("estado"))
+		// The bridge sends the search term as "busqueda"; "q" is accepted too.
+		busqueda := c.QueryParam("busqueda")
+		if busqueda == "" {
+			busqueda = c.QueryParam("q")
+		}
+		res, err := b.ObtenerTransferencias(page, pageSize, soloNoLeidas, busqueda, c.QueryParam("estado"))
 		if err != nil {
 			return echo.NewHTTPError(http.StatusInternalServerError, err.Error())
 		}

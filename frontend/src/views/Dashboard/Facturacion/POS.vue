@@ -74,7 +74,12 @@ const searchResultsContainerRef = ref<HTMLElement | null>(null);
 const searchResultItemsRef = ref<HTMLLIElement[]>([]);
 const highlightedIndex = ref(-1);
 
+// Incremented on every keystroke; a response is applied only if it belongs to
+// the latest query, so a slow earlier search can't overwrite newer results.
+let searchSeq = 0;
+
 watch(busqueda, (nuevoValor) => {
+  const seq = ++searchSeq;
   highlightedIndex.value = -1;
   searchResultItemsRef.value = [];
   clearTimeout(debounceTimer.value);
@@ -84,11 +89,15 @@ watch(busqueda, (nuevoValor) => {
     pendingAutoAdd.value = false;
     return;
   }
+  // Drop the previous query's results right away: until the new search
+  // resolves they no longer match what is typed, and Enter must not add them.
+  productosEncontrados.value = [];
   isLoading.value = true;
   debounceTimer.value = setTimeout(async () => {
     try {
       const response: ObtenerProductosPaginadoResponse =
         await ObtenerProductosPaginado(1, 10, trimmedValue, "", "asc");
+      if (seq !== searchSeq) return; // a newer query is in flight
       productosEncontrados.value = response.Records || [];
       if (productosEncontrados.value.length > 0) {
         highlightedIndex.value = 0;
@@ -101,12 +110,13 @@ watch(busqueda, (nuevoValor) => {
       }
       pendingAutoAdd.value = false;
     } catch (error) {
+      if (seq !== searchSeq) return;
       pendingAutoAdd.value = false;
       toast.error("Error de búsqueda", {
         description: "No se pudieron obtener los productos.",
       });
     } finally {
-      isLoading.value = false;
+      if (seq === searchSeq) isLoading.value = false;
     }
   }, 150);
 });
@@ -129,13 +139,16 @@ function handleProductCreated(nuevoProducto: backend.Producto) {
 }
 
 function manejarBusquedaConEnter() {
+  if (isLoading.value) {
+    // Enter came before the current query resolved (typing fast or a barcode
+    // scan): the visible list is stale, so wait and auto-add a unique match.
+    pendingAutoAdd.value = true;
+    return;
+  }
   if (highlightedIndex.value >= 0 && productosEncontrados.value[highlightedIndex.value]) {
     agregarAlCarrito(productosEncontrados.value[highlightedIndex.value]!);
   } else if (productosEncontrados.value.length === 1) {
     agregarAlCarrito(productosEncontrados.value[0]!);
-  } else if (isLoading.value) {
-    // Barcode scan: Enter came before the debounce resolved — flag for auto-add
-    pendingAutoAdd.value = true;
   }
 }
 

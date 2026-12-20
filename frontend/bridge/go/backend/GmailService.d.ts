@@ -31,9 +31,13 @@ export function ObtenerTopProductosDeProveedor(arg1:string,arg2:number):Promise<
 
 export function RevocarAuth():Promise<void>;
 
-export function SincronizarConOpciones(arg1:backend.SyncOptions):Promise<void>;
+export interface SyncStartResponse { status: "iniciado" | "en_curso"; progress: backend.GmailSyncProgress; message?: string; }
 
-export function SincronizarFacturas():Promise<void>;
+export function SincronizarConOpciones(arg1:backend.SyncOptions):Promise<SyncStartResponse>;
+
+export function CancelarSync():Promise<{ cancelada: boolean }>;
+
+export function SincronizarFacturas():Promise<SyncStartResponse>;
 
 export function SincronizarProveedoresDesdeFacturas():Promise<number>;
 

@@ -13,7 +13,10 @@ async function api(method, path, body) {
     try { const j = await res.json(); msg = j.message || j.error || msg; } catch {}
     throw new Error(msg);
   }
-  return res.json();
+  // 204 No Content / empty body (e.g. DELETE) → null instead of a JSON parse error
+  if (res.status === 204) return null;
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
 }
 
 export function EstadoAuth() { return api("GET", "/api/bancolombia/auth"); }

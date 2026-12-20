@@ -136,7 +136,6 @@ package backend
 import (
 	"context"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
@@ -207,12 +206,14 @@ var (
 type BancolombiaService struct {
 	db             *Db
 	configDir      string
-	ticker         *time.Ticker
-	done           chan struct{}
+	done           chan struct{} // closed on Shutdown
+	tickerMu       sync.Mutex    // guards tickerStop and autoPolling
+	tickerStop     chan struct{} // closed to stop the running ticker goroutine; nil when stopped
 	autoPolling    bool
 	syncMu         sync.Mutex // prevents concurrent sync runs that can deadlock the DB pool
 	syncProgress   BancolombiaProgressState
 	syncProgressMu sync.Mutex // guards syncProgress
+	tokens         *tokenStore
 }
 
 // BancolombiaAuthStatus reports authentication state to the frontend.
@@ -259,6 +260,7 @@ func NewBancolombiaService(db *Db) *BancolombiaService {
 		configDir:   filepath.Join(home, ".config", "goFarmacia"),
 		done:        make(chan struct{}),
 		autoPolling: true,
+		tokens:      newTokenStore(filepath.Join(home, ".config", "goFarmacia", "bancolombia_token.json")),
 	}
 }
 
@@ -268,12 +270,20 @@ func (b *BancolombiaService) Startup(_ context.Context) {
 
 	// Restore persisted auto-polling preference (default true if not set)
 	if val, err := b.db.GetSetting("bancolombia.autoPolling"); err == nil && val == "false" {
+		b.tickerMu.Lock()
 		b.autoPolling = false
+		b.tickerMu.Unlock()
 	}
 
-	if b.autoPolling && b.EstadoAuth().Authenticated {
+	if b.isAutoPolling() && b.EstadoAuth().Authenticated {
 		b.startTicker()
 	}
+}
+
+func (b *BancolombiaService) isAutoPolling() bool {
+	b.tickerMu.Lock()
+	defer b.tickerMu.Unlock()
+	return b.autoPolling
 }
 
 // Shutdown stops the background ticker gracefully.
@@ -283,22 +293,31 @@ func (b *BancolombiaService) Shutdown() {
 	default:
 		close(b.done)
 	}
-	if b.ticker != nil {
-		b.ticker.Stop()
-	}
+	b.stopTicker()
 }
 
+// startTicker launches the polling goroutine if it is not already running.
+// The goroutine owns its own *time.Ticker and stop channel (captured locally),
+// so stopping it while a poll is in flight can never leave it reading a nil
+// field: it finishes the current poll and then sees the closed stop channel.
 func (b *BancolombiaService) startTicker() {
-	if b.ticker != nil {
+	b.tickerMu.Lock()
+	defer b.tickerMu.Unlock()
+	if b.tickerStop != nil {
 		return
 	}
-	b.ticker = time.NewTicker(bancolombiaTickerPeriod)
+	stop := make(chan struct{})
+	b.tickerStop = stop
+	t := time.NewTicker(bancolombiaTickerPeriod)
 	go func() {
+		defer t.Stop()
 		for {
 			select {
 			case <-b.done:
 				return
-			case <-b.ticker.C:
+			case <-stop:
+				return
+			case <-t.C:
 				result, err := b.sincronizarRecientes()
 				if err != nil {
 					result.Errores = append(result.Errores, err.Error())
@@ -308,6 +327,16 @@ func (b *BancolombiaService) startTicker() {
 			}
 		}
 	}()
+}
+
+// stopTicker stops the polling goroutine, if any. Safe to call repeatedly.
+func (b *BancolombiaService) stopTicker() {
+	b.tickerMu.Lock()
+	defer b.tickerMu.Unlock()
+	if b.tickerStop != nil {
+		close(b.tickerStop)
+		b.tickerStop = nil
+	}
 }
 
 // ── OAuth2 ────────────────────────────────────────────────────────────────────
@@ -357,11 +386,8 @@ func (b *BancolombiaService) IniciarOAuth2() (string, error) {
 
 // RevocarAuth deletes the saved token.
 func (b *BancolombiaService) RevocarAuth() error {
-	if b.ticker != nil {
-		b.ticker.Stop()
-		b.ticker = nil
-	}
-	return os.Remove(b.tokenPath())
+	b.stopTicker()
+	return b.tokens.Remove()
 }
 
 func (b *BancolombiaService) startCallbackServer(cfg *oauth2.Config) {
@@ -393,7 +419,9 @@ h2{color:#f59e0b;margin-bottom:8px}p{color:#64748b}</style></head>
 		go func() {
 			time.Sleep(500 * time.Millisecond)
 			_ = srv.Shutdown(context.Background())
-			b.startTicker()
+			if b.isAutoPolling() {
+				b.startTicker()
+			}
 			b.emitBadge()
 		}()
 	})
@@ -401,36 +429,7 @@ h2{color:#f59e0b;margin-bottom:8px}p{color:#64748b}</style></head>
 }
 
 func (b *BancolombiaService) saveToken(tok *oauth2.Token) error {
-	f, err := os.OpenFile(b.tokenPath(), os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	return json.NewEncoder(f).Encode(tok)
-}
-
-// savingTokenSource wraps an oauth2.TokenSource and persists the token to disk
-// every time the access token changes (i.e. after an automatic refresh).
-// This prevents 401 errors after app restart when the stored access token has expired.
-type savingTokenSource struct {
-	mu    sync.Mutex
-	inner oauth2.TokenSource
-	last  string
-	save  func(*oauth2.Token) error
-}
-
-func (s *savingTokenSource) Token() (*oauth2.Token, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	tok, err := s.inner.Token()
-	if err != nil {
-		return nil, err
-	}
-	if tok.AccessToken != s.last {
-		s.last = tok.AccessToken
-		_ = s.save(tok)
-	}
-	return tok, nil
+	return b.tokens.Save(tok)
 }
 
 func (b *BancolombiaService) newGmailSvc() (*gmail.Service, error) {
@@ -438,22 +437,12 @@ func (b *BancolombiaService) newGmailSvc() (*gmail.Service, error) {
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.Open(b.tokenPath())
+	// Shared, auto-persisting token source (see tokenStore). The 90 s timeout
+	// prevents indefinite hangs.
+	httpClient, err := b.tokens.HTTPClient(cfg, 90*time.Second)
 	if err != nil {
-		return nil, fmt.Errorf("no autenticado — ejecuta IniciarOAuth2 primero")
+		return nil, err
 	}
-	defer f.Close()
-	tok := &oauth2.Token{}
-	if err := json.NewDecoder(f).Decode(tok); err != nil {
-		return nil, fmt.Errorf("token inválido: %w", err)
-	}
-	src := &savingTokenSource{
-		inner: cfg.TokenSource(context.Background(), tok),
-		last:  tok.AccessToken,
-		save:  b.saveToken,
-	}
-	httpClient := oauth2.NewClient(context.Background(), src)
-	httpClient.Timeout = 90 * time.Second // prevent indefinite hangs that freeze the UI
 	return gmail.NewService(context.Background(), option.WithHTTPClient(httpClient))
 }
 
@@ -534,22 +523,23 @@ type BancolombiaAutoPollingState struct {
 
 // GetAutoPolling returns whether the background ticker is enabled.
 func (b *BancolombiaService) GetAutoPolling() BancolombiaAutoPollingState {
-	return BancolombiaAutoPollingState{Enabled: b.autoPolling}
+	return BancolombiaAutoPollingState{Enabled: b.isAutoPolling()}
 }
 
 // SetAutoPolling enables or disables the background polling ticker and persists the setting.
 func (b *BancolombiaService) SetAutoPolling(enabled bool) {
+	b.tickerMu.Lock()
 	b.autoPolling = enabled
+	b.tickerMu.Unlock()
 	val := "false"
 	if enabled {
 		val = "true"
 	}
 	_ = b.db.SetSetting("bancolombia.autoPolling", val)
-	if !enabled && b.ticker != nil {
-		b.ticker.Stop()
-		b.ticker = nil
-	} else if enabled && b.ticker == nil && b.EstadoAuth().Authenticated {
-		b.startTicker()
+	if !enabled {
+		b.stopTicker()
+	} else if b.EstadoAuth().Authenticated {
+		b.startTicker() // no-op if already running
 	}
 }
 

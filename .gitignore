@@ -21,6 +21,9 @@
 # Environment variables and secrets
 *.env
 credentials.json
+*_credentials.json
+*_token.json
+token.json
 db_config.json
 .DS_Store
 .vscode/

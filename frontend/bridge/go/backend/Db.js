@@ -15,7 +15,10 @@ async function api(method, path, body) {
     try { const j = await res.json(); msg = j.message || j.error || msg; } catch {}
     throw new Error(msg);
   }
-  return res.json();
+  // 204 No Content / empty body (e.g. DELETE) → null instead of a JSON parse error
+  if (res.status === 204) return null;
+  const text = await res.text();
+  return text ? JSON.parse(text) : null;
 }
 
 async function apiBlob(path, filename) {
@@ -34,8 +37,8 @@ async function apiBlob(path, filename) {
 
 export function GetDBStatus() { return api("GET", "/api/config/db-status"); }
 export async function IsSetupMode() { const r = await api("GET", "/api/config/setup-mode"); return r.setupMode === true; }
-export function ConfigurarDB(cfg) { return api("POST", "/api/config/configurar-db", cfg); }
-export function TestDBConnection(cfg) { return api("POST", "/api/config/test-connection", cfg); }
+export function ConfigurarDB(dsn) { return api("POST", "/api/config/configurar-db", { DSN: dsn }); }
+export function TestDBConnection(dsn) { return api("POST", "/api/config/test-connection", { DSN: dsn }); }
 export function LoginVendedor(creds) { return api("POST", "/api/auth/login", creds); }
 export function VerificarLoginMFA(tokenStr, code) { return api("POST", "/api/auth/verify-mfa", { token: tokenStr, code }); }
 export function RegistrarVendedor(v) { return api("POST", "/api/auth/register", v); }
