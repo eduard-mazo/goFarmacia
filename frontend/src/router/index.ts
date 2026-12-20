@@ -114,6 +114,13 @@ const routes = [
         meta: { role: "admin" },
       },
       {
+        path: "compras/archivo-xml",
+        name: "ArchivoXML",
+        component: () =>
+          import("@/views/Dashboard/Compras/ArchivoXML.vue"),
+        meta: { role: "admin" },
+      },
+      {
         path: "tesoreria/bancolombia",
         name: "TransferenciasBancolombia",
         component: () =>

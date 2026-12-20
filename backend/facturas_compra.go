@@ -30,6 +30,17 @@ type FacturaCompra struct {
 	ReferenciaDocumento string                 `json:"ReferenciaDocumento"` // Para notas: número factura origen
 	EmailMessageID      string                 `json:"EmailMessageID"`
 	Detalles        []FacturaCompraDetalle `json:"Detalles"`
+
+	// Parser v2 (vacíos en documentos aún no reprocesados).
+	OrdenCompra          string `json:"OrdenCompra"`
+	Remision             string `json:"Remision"`
+	FechaVencimientoPago string `json:"FechaVencimientoPago"` // YYYY-MM-DD
+	FormaPago            string `json:"FormaPago"`            // contado | credito
+	ParserVersion        int    `json:"ParserVersion"`
+	TieneXML             bool   `json:"TieneXML"`
+
+	// XMLRaw is the original XML to archive with the document (not serialised).
+	XMLRaw []byte `json:"-"`
 }
 
 // FacturaCompraDetalle represents one product line from a DIAN electronic invoice.
@@ -43,6 +54,24 @@ type FacturaCompraDetalle struct {
 	TotalLinea        float64           `json:"TotalLinea"`
 	ImpuestoLinea     float64           `json:"ImpuestoLinea"`
 	Propiedades       map[string]string `json:"Propiedades"`
+
+	// Parser v2 (vacíos en líneas aún no reprocesadas).
+	Linea             int     `json:"Linea"`
+	CodigoOriginal    string  `json:"CodigoOriginal"`
+	CodigoVendedor    string  `json:"CodigoVendedor"`
+	CodigoEstandar    string  `json:"CodigoEstandar"`
+	EsquemaEstandar   string  `json:"EsquemaEstandar"`
+	EAN               string  `json:"EAN"`
+	CUM               string  `json:"CUM"`
+	RegistroSanitario string  `json:"RegistroSanitario"`
+	Lote              string  `json:"Lote"`
+	FechaVencimiento  string  `json:"FechaVencimiento"` // YYYY-MM-DD
+	UnidadMedida      string  `json:"UnidadMedida"`
+	Empaque           float64 `json:"Empaque"`
+	PrecioNeto        float64 `json:"PrecioNeto"`
+	DescuentoLinea    float64 `json:"DescuentoLinea"`
+	Bonificacion      bool    `json:"Bonificacion"`
+	PrecioReferencia  float64 `json:"PrecioReferencia"`
 }
 
 // FacturasCompraResponse is the paginated response returned to the frontend.
@@ -72,35 +101,45 @@ func bareMessageID(id string) string {
 //     number, supplier and document type. Matching on the message alone would
 //     hide the second document of a ZIP that holds several.
 func (d *Db) ExisteFacturaCompraConDetalle(emailMessageID, cufe, numero, proveedorNIT, tipoDoc string) (bool, string, error) {
+	uuid, reason, err := d.BuscarFacturaCompraExistente(emailMessageID, cufe, numero, proveedorNIT, tipoDoc)
+	return uuid != "", reason, err
+}
+
+// BuscarFacturaCompraExistente is ExisteFacturaCompraConDetalle returning the
+// UUID of the matching row ("" when the document is new).
+func (d *Db) BuscarFacturaCompraExistente(emailMessageID, cufe, numero, proveedorNIT, tipoDoc string) (string, string, error) {
 	ctx := context.Background()
 	cufe = strings.TrimSpace(cufe)
 	if tipoDoc == "" {
 		tipoDoc = "01"
 	}
-	var matchedNumero, matchedCUFE, matchedMsgID, matchedTipo string
+	var matchedUUID, matchedNumero, matchedCUFE, matchedMsgID, matchedTipo string
 	err := d.QueryRow(ctx,
-		`SELECT numero_factura,
+		`SELECT uuid::text,
+		        numero_factura,
 		        COALESCE(cufe,''),
 		        COALESCE(email_message_id,''),
 		        COALESCE(tipo_documento,'01')
 		 FROM facturas_compra
 		 WHERE ($2 <> '' AND cufe = $2)
-		    OR ($2 = '' AND cufe IS NULL
-		        AND email_message_id IN ($1, $6)
+		    -- Same email, number, supplier and type is the same document even
+		    -- when its stored CUFE differs (an earlier parser read another one).
+		    OR (email_message_id IN ($1, $6)
 		        AND numero_factura = $3 AND proveedor_nit = $4
 		        AND COALESCE(tipo_documento,'01') = $5)
+		 ORDER BY CASE WHEN $2 <> '' AND cufe = $2 THEN 0 ELSE 1 END
 		 LIMIT 1`,
 		emailMessageID, cufe, numero, proveedorNIT, tipoDoc, bareMessageID(emailMessageID),
-	).Scan(&matchedNumero, &matchedCUFE, &matchedMsgID, &matchedTipo)
+	).Scan(&matchedUUID, &matchedNumero, &matchedCUFE, &matchedMsgID, &matchedTipo)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, "", nil
+		return "", "", nil
 	}
 	if err != nil {
-		return false, "", err
+		return "", "", err
 	}
 	reason := fmt.Sprintf("ya existe %s[%s] cufe=%.16s… msg=%.16s…",
 		matchedNumero, matchedTipo, matchedCUFE, matchedMsgID)
-	return true, reason, nil
+	return matchedUUID, reason, nil
 }
 
 // GuardarFacturaCompra inserts a purchase invoice and all its line items in one
@@ -124,17 +163,24 @@ func (d *Db) GuardarFacturaCompra(f FacturaCompra) error {
 	if tipoDoc == "" {
 		tipoDoc = "01"
 	}
+	parserVersion := f.ParserVersion
+	if parserVersion == 0 {
+		parserVersion = 1
+	}
 	res, err := tx.ExecContext(ctx, `
 		INSERT INTO facturas_compra
 			(uuid, proveedor_nit, proveedor_nombre, cliente_nit, cliente_nombre,
 			 numero_factura, cufe, fecha_emision, moneda, subtotal, iva, total,
-			 estado, tipo_documento, referencia_documento, email_message_id)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)
+			 estado, tipo_documento, referencia_documento, email_message_id,
+			 orden_compra, remision, fecha_vencimiento_pago, forma_pago, parser_version)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
+		        NULLIF($17,''), NULLIF($18,''), NULLIF($19,'')::date, NULLIF($20,''), $21)
 		ON CONFLICT DO NOTHING`,
 		f.UUID, f.ProveedorNIT, f.ProveedorNombre, f.ClienteNIT, f.ClienteNombre,
 		f.NumeroFactura, cufe, f.FechaEmision, f.Moneda,
 		f.Subtotal, f.IVA, f.Total, f.Estado,
 		tipoDoc, f.ReferenciaDocumento, f.EmailMessageID,
+		f.OrdenCompra, f.Remision, f.FechaVencimientoPago, f.FormaPago, parserVersion,
 	)
 	if err != nil {
 		return fmt.Errorf("error insertando factura_compra: %w", err)
@@ -148,14 +194,29 @@ func (d *Db) GuardarFacturaCompra(f FacturaCompra) error {
 		_, err = tx.ExecContext(ctx, `
 			INSERT INTO facturas_compra_detalles
 				(uuid, factura_compra_uuid, codigo_producto, descripcion,
-				 cantidad, precio_unitario, total_linea, impuesto_linea, propiedades)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+				 cantidad, precio_unitario, total_linea, impuesto_linea, propiedades,
+				 linea, codigo_vendedor, codigo_estandar, esquema_estandar, ean, cum,
+				 registro_sanitario, lote, fecha_vencimiento, unidad_medida, empaque,
+				 precio_neto, descuento_linea, bonificacion, precio_referencia)
+			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,
+			        NULLIF($10,0), NULLIF($11,''), NULLIF($12,''), NULLIF($13,''), NULLIF($14,''), NULLIF($15,''),
+			        NULLIF($16,''), NULLIF($17,''), NULLIF($18,'')::date, NULLIF($19,''), NULLIF($20::numeric,0),
+			        CASE WHEN $10 > 0 AND $5::numeric > 0 THEN $21::numeric END, $22, $23, NULLIF($24::numeric,0))`,
 			det.UUID, f.UUID, det.CodigoProducto, det.Descripcion,
 			det.Cantidad, det.PrecioUnitario, det.TotalLinea, det.ImpuestoLinea,
 			string(props),
+			det.Linea, det.CodigoVendedor, det.CodigoEstandar, det.EsquemaEstandar, det.EAN, det.CUM,
+			det.RegistroSanitario, det.Lote, det.FechaVencimiento, det.UnidadMedida, det.Empaque,
+			det.PrecioNeto, det.DescuentoLinea, det.Bonificacion, det.PrecioReferencia,
 		)
 		if err != nil {
 			return fmt.Errorf("error insertando detalle '%s': %w", det.Descripcion, err)
+		}
+	}
+
+	if len(f.XMLRaw) > 0 {
+		if err := guardarXMLFacturaTx(ctx, tx, f.UUID, f.XMLRaw, "sync"); err != nil {
+			return fmt.Errorf("error archivando XML de %s: %w", f.NumeroFactura, err)
 		}
 	}
 
@@ -252,7 +313,11 @@ func (d *Db) ObtenerDetalleFacturaCompra(uuid string) (FacturaCompra, error) {
 		       numero_factura, COALESCE(cufe,''), fecha_emision, moneda,
 		       subtotal, iva, total, estado,
 		       COALESCE(tipo_documento,'01'), COALESCE(referencia_documento,''),
-		       COALESCE(email_message_id,'')
+		       COALESCE(email_message_id,''),
+		       COALESCE(orden_compra,''), COALESCE(remision,''),
+		       COALESCE(to_char(fecha_vencimiento_pago,'YYYY-MM-DD'),''), COALESCE(forma_pago,''),
+		       parser_version,
+		       EXISTS (SELECT 1 FROM facturas_compra_xml x WHERE x.factura_compra_uuid = facturas_compra.uuid)
 		FROM facturas_compra WHERE uuid = $1`, uuid,
 	).Scan(
 		&f.UUID, &f.ProveedorNIT, &f.ProveedorNombre,
@@ -260,6 +325,8 @@ func (d *Db) ObtenerDetalleFacturaCompra(uuid string) (FacturaCompra, error) {
 		&f.FechaEmision, &f.Moneda, &f.Subtotal, &f.IVA, &f.Total,
 		&f.Estado, &f.TipoDocumento, &f.ReferenciaDocumento,
 		&f.EmailMessageID,
+		&f.OrdenCompra, &f.Remision, &f.FechaVencimientoPago, &f.FormaPago,
+		&f.ParserVersion, &f.TieneXML,
 	)
 	if err != nil {
 		return FacturaCompra{}, err
@@ -268,10 +335,16 @@ func (d *Db) ObtenerDetalleFacturaCompra(uuid string) (FacturaCompra, error) {
 	rows, err := d.Query(ctx, `
 		SELECT uuid, COALESCE(codigo_producto,''), descripcion,
 		       cantidad, precio_unitario, total_linea, impuesto_linea,
-		       COALESCE(propiedades::text,'{}')
+		       COALESCE(propiedades::text,'{}'),
+		       COALESCE(linea,0), COALESCE(codigo_original,''), COALESCE(codigo_vendedor,''),
+		       COALESCE(codigo_estandar,''), COALESCE(esquema_estandar,''), COALESCE(ean,''),
+		       COALESCE(cum,''), COALESCE(registro_sanitario,''), COALESCE(lote,''),
+		       COALESCE(to_char(fecha_vencimiento,'YYYY-MM-DD'),''), COALESCE(unidad_medida,''),
+		       COALESCE(empaque,0), COALESCE(precio_neto,0), COALESCE(descuento_linea,0),
+		       bonificacion, COALESCE(precio_referencia,0)
 		FROM facturas_compra_detalles
 		WHERE factura_compra_uuid = $1
-		ORDER BY created_at`, uuid)
+		ORDER BY linea NULLS LAST, created_at, uuid`, uuid)
 	if err != nil {
 		return f, err
 	}
@@ -285,11 +358,20 @@ func (d *Db) ObtenerDetalleFacturaCompra(uuid string) (FacturaCompra, error) {
 			&det.UUID, &det.CodigoProducto, &det.Descripcion,
 			&det.Cantidad, &det.PrecioUnitario, &det.TotalLinea,
 			&det.ImpuestoLinea, &propsJSON,
+			&det.Linea, &det.CodigoOriginal, &det.CodigoVendedor,
+			&det.CodigoEstandar, &det.EsquemaEstandar, &det.EAN,
+			&det.CUM, &det.RegistroSanitario, &det.Lote,
+			&det.FechaVencimiento, &det.UnidadMedida,
+			&det.Empaque, &det.PrecioNeto, &det.DescuentoLinea,
+			&det.Bonificacion, &det.PrecioReferencia,
 		); err != nil {
-			continue
+			return f, err
 		}
 		_ = json.Unmarshal([]byte(propsJSON), &det.Propiedades)
 		f.Detalles = append(f.Detalles, det)
+	}
+	if err := rows.Err(); err != nil {
+		return f, err
 	}
 	if f.Detalles == nil {
 		f.Detalles = []FacturaCompraDetalle{}

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -35,6 +36,7 @@ var ErrSyncEnCurso = errors.New("ya hay una sincronización en curso")
 const (
 	syncLiveLogLimit      = 300 // log lines kept in memory for the UI
 	syncPersistedLogLimit = 100 // log lines persisted with the last run
+	syncPersistEvery      = 50  // persist the running state every N messages
 	// incrementalOverlap re-reads a little before the last successful run so
 	// mail indexed late is not missed; duplicates are skipped by CUFE.
 	incrementalOverlap = 2 * time.Hour
@@ -233,6 +235,11 @@ func (r *mailSyncRunner) log(nivel, msg string) {
 	}
 	r.mu.Unlock()
 	EventBus.Emit(r.provider+":sync:log", entry)
+	// Errors also go to the server log: the in-memory log keeps only the last
+	// lines, so a long run would otherwise lose them.
+	if nivel == "error" && r.db != nil && r.db.Log != nil {
+		r.db.Log.Warnf("[%s sync] %s", r.label, msg)
+	}
 }
 
 func (r *mailSyncRunner) update(fn func(st *GmailSyncProgress)) {
@@ -279,7 +286,11 @@ func (r *mailSyncRunner) execute(ctx context.Context, opts SyncOptions, newSourc
 	}
 
 	r.update(func(st *GmailSyncProgress) { st.Fase = "recolectando" })
-	r.log("info", fmt.Sprintf("Modo: %s — buscando correos con facturas en %s…", describeSyncModo(opts), r.label))
+	if opts.Modo == "xml" {
+		r.log("info", "Buscando documentos sin XML archivado o leídos con un lector anterior…")
+	} else {
+		r.log("info", fmt.Sprintf("Modo: %s — buscando correos con facturas en %s…", describeSyncModo(opts), r.label))
+	}
 
 	refs, err := src.ListMessages(ctx, opts, func(n int) {
 		r.update(func(st *GmailSyncProgress) { st.Total = n })
@@ -292,11 +303,19 @@ func (r *mailSyncRunner) execute(ctx context.Context, opts SyncOptions, newSourc
 	r.update(func(st *GmailSyncProgress) { st.Total = len(refs) })
 
 	if len(refs) == 0 {
-		r.log("warn", "Sin correos con adjunto ZIP en el rango seleccionado")
+		if opts.Modo == "xml" {
+			r.log("ok", "No hay documentos pendientes: todos tienen su XML archivado y están al día")
+		} else {
+			r.log("warn", "Sin correos con adjunto ZIP en el rango seleccionado")
+		}
 		return
 	}
 
-	r.log("info", fmt.Sprintf("%d correos encontrados — procesando con %d workers…", len(refs), r.workers))
+	if opts.Modo == "xml" {
+		r.log("info", fmt.Sprintf("%d pendientes (correos por descargar y documentos por reprocesar) — %d workers…", len(refs), r.workers))
+	} else {
+		r.log("info", fmt.Sprintf("%d correos encontrados — procesando con %d workers…", len(refs), r.workers))
+	}
 	r.update(func(st *GmailSyncProgress) { st.Fase = "procesando" })
 
 	// ── parallel worker pool ──────────────────────────────────────────────
@@ -311,7 +330,7 @@ func (r *mailSyncRunner) execute(ctx context.Context, opts SyncOptions, newSourc
 		go func() {
 			defer wg.Done()
 			for ref := range jobs {
-				mr := src.ProcessMessage(runCtx, ref)
+				mr := processSafely(runCtx, src, ref, r.db, r.label)
 				resultCh <- mr
 				if mr.fatal != nil {
 					stopWorkers(mr.fatal) // e.g. refresh token revoked: stop everything
@@ -334,6 +353,8 @@ func (r *mailSyncRunner) execute(ctx context.Context, opts SyncOptions, newSourc
 	for mr := range resultCh {
 		result.Nuevas += mr.nuevas
 		result.Duplicadas += mr.duplicadas
+		result.XMLArchivados += mr.xmlArchivados
+		result.Reprocesadas += mr.reprocesadas
 		for _, l := range mr.logs {
 			r.log(l.Nivel, l.Mensaje)
 		}
@@ -344,15 +365,24 @@ func (r *mailSyncRunner) execute(ctx context.Context, opts SyncOptions, newSourc
 		if mr.fatal != nil && fatal == nil {
 			fatal = mr.fatal
 		}
+		var procesados int
 		r.update(func(st *GmailSyncProgress) {
 			st.Procesados++
+			procesados = st.Procesados
 			st.Nuevas = result.Nuevas
 			st.Duplicadas = result.Duplicadas
+			st.XMLArchivados = result.XMLArchivados
+			st.Reprocesadas = result.Reprocesadas
 			st.Errores = len(result.Errores)
 			if mr.ultimoNro != "" {
 				st.UltimoNro = mr.ultimoNro
 			}
 		})
+		// Persist the counters now and then, so a restart in the middle of a
+		// long run still shows how far it got.
+		if procesados%syncPersistEvery == 0 {
+			r.persist()
+		}
 	}
 
 	if result.Nuevas > 0 {
@@ -361,6 +391,19 @@ func (r *mailSyncRunner) execute(ctx context.Context, opts SyncOptions, newSourc
 		}
 	}
 	return
+}
+
+// processSafely runs one message and turns a panic (e.g. a malformed document
+// hitting a parser bug) into a per-message error, so one bad email cannot
+// bring the whole server down from a worker goroutine.
+func processSafely(ctx context.Context, src mailSource, ref mailMessageRef, db *Db, label string) (mr msgProcessResult) {
+	defer func() {
+		if p := recover(); p != nil {
+			db.Log.Errorf("[%s sync] panic procesando %s: %v\n%s", label, ref.ID, p, debug.Stack())
+			mr = msgProcessResult{errMsg: fmt.Sprintf("error interno procesando %q: %v", ref.Subject, p)}
+		}
+	}()
+	return src.ProcessMessage(ctx, ref)
 }
 
 // finish computes the final state, persists it and notifies listeners.
@@ -390,8 +433,12 @@ func (r *mailSyncRunner) finish(ctx context.Context, startedAt time.Time, result
 	}
 
 	if estado == syncEstadoCompletado {
-		r.log("ok", fmt.Sprintf("Listo — %d revisados · %d nuevas · %d duplicadas · %d errores",
-			result.Total, result.Nuevas, result.Duplicadas, len(result.Errores)))
+		resumen := fmt.Sprintf("Listo — %d revisados · %d nuevas · %d duplicadas · %d errores",
+			result.Total, result.Nuevas, result.Duplicadas, len(result.Errores))
+		if result.XMLArchivados > 0 {
+			resumen += fmt.Sprintf(" · %d XML archivados (%d reprocesados)", result.XMLArchivados, result.Reprocesadas)
+		}
+		r.log("ok", resumen)
 	}
 
 	// Advance the incremental watermark only on a clean run: if any message
@@ -416,6 +463,8 @@ func (r *mailSyncRunner) finish(ctx context.Context, startedAt time.Time, result
 	r.state.Total = max(r.state.Total, result.Total)
 	r.state.Nuevas = result.Nuevas
 	r.state.Duplicadas = result.Duplicadas
+	r.state.XMLArchivados = result.XMLArchivados
+	r.state.Reprocesadas = result.Reprocesadas
 	r.state.Errores = len(result.Errores)
 	r.mu.Unlock()
 
@@ -444,6 +493,8 @@ func describeSyncModo(opts SyncOptions) string {
 		return "último mes"
 	case "rango":
 		return fmt.Sprintf("rango %s → %s", orDash(opts.Desde), orDash(opts.Hasta))
+	case "xml":
+		return "recuperar XML faltantes y reprocesar"
 	case "incremental":
 		if opts.Desde != "" {
 			return "desde " + opts.Desde

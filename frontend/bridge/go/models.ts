@@ -663,6 +663,22 @@ export namespace backend {
 	    TotalLinea: number;
 	    ImpuestoLinea: number;
 	    Propiedades: Record<string, string>;
+	    Linea: number;
+	    CodigoOriginal: string;
+	    CodigoVendedor: string;
+	    CodigoEstandar: string;
+	    EsquemaEstandar: string;
+	    EAN: string;
+	    CUM: string;
+	    RegistroSanitario: string;
+	    Lote: string;
+	    FechaVencimiento: string;
+	    UnidadMedida: string;
+	    Empaque: number;
+	    PrecioNeto: number;
+	    DescuentoLinea: number;
+	    Bonificacion: boolean;
+	    PrecioReferencia: number;
 	
 	    static createFrom(source: any = {}) {
 	        return new FacturaCompraDetalle(source);
@@ -679,6 +695,22 @@ export namespace backend {
 	        this.TotalLinea = source["TotalLinea"];
 	        this.ImpuestoLinea = source["ImpuestoLinea"];
 	        this.Propiedades = source["Propiedades"];
+	        this.Linea = source["Linea"];
+	        this.CodigoOriginal = source["CodigoOriginal"];
+	        this.CodigoVendedor = source["CodigoVendedor"];
+	        this.CodigoEstandar = source["CodigoEstandar"];
+	        this.EsquemaEstandar = source["EsquemaEstandar"];
+	        this.EAN = source["EAN"];
+	        this.CUM = source["CUM"];
+	        this.RegistroSanitario = source["RegistroSanitario"];
+	        this.Lote = source["Lote"];
+	        this.FechaVencimiento = source["FechaVencimiento"];
+	        this.UnidadMedida = source["UnidadMedida"];
+	        this.Empaque = source["Empaque"];
+	        this.PrecioNeto = source["PrecioNeto"];
+	        this.DescuentoLinea = source["DescuentoLinea"];
+	        this.Bonificacion = source["Bonificacion"];
+	        this.PrecioReferencia = source["PrecioReferencia"];
 	    }
 	}
 	export class FacturaCompra {
@@ -700,6 +732,12 @@ export namespace backend {
 	    ReferenciaDocumento: string;
 	    EmailMessageID: string;
 	    Detalles: FacturaCompraDetalle[];
+	    OrdenCompra: string;
+	    Remision: string;
+	    FechaVencimientoPago: string;
+	    FormaPago: string;
+	    ParserVersion: number;
+	    TieneXML: boolean;
 	
 	    static createFrom(source: any = {}) {
 	        return new FacturaCompra(source);
@@ -725,6 +763,12 @@ export namespace backend {
 	        this.ReferenciaDocumento = source["ReferenciaDocumento"];
 	        this.EmailMessageID = source["EmailMessageID"];
 	        this.Detalles = this.convertValues(source["Detalles"], FacturaCompraDetalle);
+	        this.OrdenCompra = source["OrdenCompra"];
+	        this.Remision = source["Remision"];
+	        this.FechaVencimientoPago = source["FechaVencimientoPago"];
+	        this.FormaPago = source["FormaPago"];
+	        this.ParserVersion = source["ParserVersion"];
+	        this.TieneXML = source["TieneXML"];
 	    }
 	
 		convertValues(a: any, classs: any, asMap: boolean = false): any {
@@ -836,6 +880,8 @@ export namespace backend {
 	    duplicadas: number;
 	    errores: number;
 	    ultimoNro: string;
+	    xmlArchivados: number;
+	    reprocesadas: number;
 	    error: string;
 	    reauth: boolean;
 	    ultimaExitosa: string;
@@ -864,6 +910,8 @@ export namespace backend {
 	        this.duplicadas = source["duplicadas"];
 	        this.errores = source["errores"];
 	        this.ultimoNro = source["ultimoNro"];
+	        this.xmlArchivados = source["xmlArchivados"];
+	        this.reprocesadas = source["reprocesadas"];
 	        this.error = source["error"];
 	        this.reauth = source["reauth"];
 	        this.ultimaExitosa = source["ultimaExitosa"];

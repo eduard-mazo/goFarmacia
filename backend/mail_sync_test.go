@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -348,4 +349,43 @@ func waitFor(t *testing.T, cond func() bool) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatal("timeout waiting for condition")
+}
+
+// panicSource panics on one message; the run must survive and report it.
+type panicSource struct {
+	refs  int
+	seen  atomic.Int32
+	boomN int
+}
+
+func (p *panicSource) ListMessages(_ context.Context, _ SyncOptions, onFound func(int)) ([]mailMessageRef, error) {
+	refs := make([]mailMessageRef, p.refs)
+	for i := range refs {
+		refs[i] = mailMessageRef{ID: fmt.Sprint(i), Subject: fmt.Sprint("msg ", i)}
+	}
+	onFound(len(refs))
+	return refs, nil
+}
+
+func (p *panicSource) ProcessMessage(_ context.Context, ref mailMessageRef) msgProcessResult {
+	p.seen.Add(1)
+	if ref.ID == fmt.Sprint(p.boomN) {
+		panic("boom")
+	}
+	return msgProcessResult{duplicadas: 1}
+}
+
+func TestRunnerWorkerPanicIsContained(t *testing.T) {
+	r := newTestRunner(t)
+	src := &panicSource{refs: 10, boomN: 3}
+	res, err := r.Run(SyncOptions{Modo: "hoy"}, "manual", func() (mailSource, error) { return src, nil })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if src.seen.Load() != 10 || res.Duplicadas != 9 || len(res.Errores) != 1 || !strings.Contains(res.Errores[0], "boom") {
+		t.Fatalf("seen=%d result=%+v", src.seen.Load(), res)
+	}
+	if s := r.Snapshot(); s.Estado != syncEstadoCompletado || s.Running {
+		t.Fatalf("estado final: %+v", s)
+	}
 }

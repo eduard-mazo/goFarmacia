@@ -80,6 +80,20 @@ func TestIntegrationFacturaCompraDedup(t *testing.T) {
 		t.Fatalf("no-CUFE race: want ErrFacturaCompraDuplicada, got %v", err)
 	}
 
+	// The same document of the same email read with another CUFE (an earlier
+	// parser read a different one) is the same document: found by the check
+	// and rejected by the unique index of migration 16.
+	if ok, _, err := d.ExisteFacturaCompraConDetalle(msg, "cufe-otro-"+uuid.NewString(), "FV-1", nit, "01"); err != nil || !ok {
+		t.Fatalf("same email+number with another CUFE not detected: %v %v", ok, err)
+	}
+	if err := d.GuardarFacturaCompra(mk("FV-1", "cufe-otro-"+uuid.NewString(), "01")); !errors.Is(err, ErrFacturaCompraDuplicada) {
+		t.Fatalf("same email+number with another CUFE: want ErrFacturaCompraDuplicada, got %v", err)
+	}
+	// The CUFE match wins over the email match when both exist.
+	if got, _, _ := d.BuscarFacturaCompraExistente("gmail:otro-"+uuid.NewString(), cufe1, "FV-1", nit, "01"); got == "" {
+		t.Fatal("CUFE match from another email not found")
+	}
+
 	var nullCufe int
 	_ = d.DB.QueryRow(`SELECT COUNT(*) FROM facturas_compra WHERE proveedor_nit = $1 AND cufe IS NULL`, nit).Scan(&nullCufe)
 	if nullCufe != 2 {

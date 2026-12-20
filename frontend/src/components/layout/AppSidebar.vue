@@ -22,6 +22,7 @@ import {
   Mail,
   Landmark,
   HardDrive,
+  FileCode2,
 } from "lucide-vue-next";
 import NavMain from "@/components/layout/NavMain.vue";
 import NavUser from "@/components/layout/NavUser.vue";
@@ -81,6 +82,7 @@ const erpNav: NavItem[] = [
     icon: Mail,
     items: [
       { title: "Facturas Electrónicas", url: "/dashboard/compras/facturas", icon: Mail },
+      { title: "Archivo XML", url: "/dashboard/compras/archivo-xml", icon: FileCode2 },
     ],
   },
   {

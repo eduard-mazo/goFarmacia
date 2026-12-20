@@ -24,6 +24,7 @@ func NewRouter(
 	bancolombia *backend.BancolombiaService,
 	drive *backend.DriveBackupService,
 	outlook *backend.OutlookService,
+	facturasXML *backend.FacturasXMLService,
 	assets embed.FS,
 ) *echo.Echo {
 	e := echo.New()
@@ -209,6 +210,13 @@ func NewRouter(
 	admin.GET("/gmail/proveedores/:nit/top-productos", handlers.GmailObtenerTopProductosDeProveedor(gmail))
 	admin.GET("/gmail/proveedores/resumen-compras", handlers.GmailObtenerResumenCompras(gmail))
 	admin.POST("/gmail/proveedores/sincronizar", handlers.GmailSincronizarProveedoresDesdeFacturas(gmail))
+	// archivo XML de compras: recuperación masiva, reproceso y reporte de calidad
+	admin.GET("/facturas-xml/progreso", handlers.FacturasXMLProgreso(facturasXML))
+	admin.POST("/facturas-xml/recuperar", handlers.FacturasXMLIniciar(facturasXML))
+	admin.POST("/facturas-xml/cancelar", handlers.FacturasXMLCancelar(facturasXML))
+	admin.GET("/facturas-xml/reporte", handlers.FacturasXMLReporte(facturasXML))
+	admin.GET("/facturas-compra/:uuid/xml", handlers.FacturaCompraXML(db))
+
 	admin.GET("/gmail/auto-sync", handlers.GmailGetAutoSync(gmail))
 	admin.PUT("/gmail/auto-sync", handlers.GmailSetAutoSync(gmail))
 

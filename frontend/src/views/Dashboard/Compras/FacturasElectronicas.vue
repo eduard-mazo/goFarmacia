@@ -25,10 +25,11 @@ import {
   Mail, RefreshCw, ShieldCheck, ShieldOff, Eye,
   Search, Loader2, CheckCircle2, AlertCircle, FolderOpen,
   CalendarDays, ChevronDown, FileSearch, ArrowUpDown, ArrowUp, ArrowDown, Terminal,
-  XCircle, Square, History,
+  XCircle, Square, History, FileDown,
 } from "lucide-vue-next";
 import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { toast } from "vue-sonner";
+import { DescargarXML } from "@/../bridge/go/backend/FacturasXMLService";
 import { EventsOn, EventsOff } from "@/../bridge/runtime/runtime";
 import { backend } from "@/../bridge/go/models";
 import {
@@ -353,6 +354,14 @@ const verDetalle = async (factura: backend.FacturaCompra) => {
   }
 };
 
+const descargarXML = async (factura: backend.FacturaCompra) => {
+  try {
+    await DescargarXML(factura.UUID, `${factura.ProveedorNIT}_${factura.NumeroFactura}`);
+  } catch (e) {
+    toast.error("No se pudo descargar el XML", { description: String((e as Error).message ?? e) });
+  }
+};
+
 const cambiarEstado = async (factura: backend.FacturaCompra, estado: string) => {
   await ActualizarEstadoFacturaCompra(factura.UUID, estado);
   cargarFacturas();
@@ -604,6 +613,15 @@ watch(busqueda, () => {
           </div>
         </div>
 
+        <!-- Datos de pedido / pago (lector v2) -->
+        <div v-if="detailFactura.OrdenCompra || detailFactura.Remision || detailFactura.FechaVencimientoPago || detailFactura.FormaPago"
+             class="flex flex-wrap gap-x-4 gap-y-1 text-xs text-muted-foreground">
+          <span v-if="detailFactura.FormaPago">Pago: <span class="text-foreground">{{ detailFactura.FormaPago === 'credito' ? 'Crédito' : 'Contado' }}</span></span>
+          <span v-if="detailFactura.FechaVencimientoPago">Vence: <span class="text-foreground">{{ detailFactura.FechaVencimientoPago }}</span></span>
+          <span v-if="detailFactura.OrdenCompra">Pedido: <span class="text-foreground font-mono">{{ detailFactura.OrdenCompra }}</span></span>
+          <span v-if="detailFactura.Remision">Remisión: <span class="text-foreground font-mono">{{ detailFactura.Remision }}</span></span>
+        </div>
+
         <!-- Estado selector -->
         <div class="flex items-center gap-2 mt-1">
           <span class="text-xs text-muted-foreground">Estado:</span>
@@ -617,6 +635,10 @@ watch(busqueda, () => {
               <SelectItem value="IGNORADA"  class="text-xs">Ignorada</SelectItem>
             </SelectContent>
           </Select>
+          <Button v-if="detailFactura.TieneXML" variant="outline" size="sm" class="h-7 text-xs ml-auto"
+            @click="descargarXML(detailFactura!)">
+            <FileDown class="h-3.5 w-3.5 mr-1" />XML
+          </Button>
         </div>
 
         <!-- Line items -->
@@ -638,11 +660,31 @@ watch(busqueda, () => {
               <tbody>
                 <tr v-for="det in detailFactura.Detalles" :key="det.UUID"
                   class="border-b last:border-b-0 hover:bg-muted/30">
-                  <td class="h-8 px-3 max-w-[220px] truncate uppercase">{{ det.Descripcion }}</td>
-                  <td class="h-8 px-3 font-mono text-muted-foreground">{{ det.CodigoProducto || "—" }}</td>
-                  <td class="h-8 px-3 text-right">{{ det.Cantidad }}</td>
-                  <td class="h-8 px-3 text-right">{{ formatCOP(det.PrecioUnitario) }}</td>
-                  <td class="h-8 px-3 text-right font-medium">{{ formatCOP(det.TotalLinea) }}</td>
+                  <td class="py-1.5 px-3 max-w-[240px]">
+                    <p class="truncate uppercase" :title="det.Descripcion">{{ det.Descripcion }}</p>
+                    <p v-if="det.EAN || det.Lote || det.FechaVencimiento || det.CUM || det.Bonificacion"
+                       class="flex flex-wrap gap-x-2 text-[10px] text-muted-foreground mt-0.5">
+                      <span v-if="det.Bonificacion" class="text-emerald-700 font-medium">Bonificación</span>
+                      <span v-if="det.EAN" class="font-mono" title="Código de barras (EAN)">EAN {{ det.EAN }}</span>
+                      <span v-if="det.CUM" class="font-mono">CUM {{ det.CUM }}</span>
+                      <span v-if="det.Lote">Lote {{ det.Lote }}</span>
+                      <span v-if="det.FechaVencimiento">Vence {{ det.FechaVencimiento }}</span>
+                    </p>
+                  </td>
+                  <td class="py-1.5 px-3 font-mono text-muted-foreground">
+                    {{ det.CodigoProducto || "—" }}
+                    <p v-if="det.CodigoOriginal" class="text-[10px] line-through text-muted-foreground/60"
+                       title="Código que tenía antes de la corrección">{{ det.CodigoOriginal }}</p>
+                  </td>
+                  <td class="py-1.5 px-3 text-right">{{ det.Cantidad }}<span v-if="det.UnidadMedida" class="text-[10px] text-muted-foreground"> {{ det.UnidadMedida }}</span></td>
+                  <td class="py-1.5 px-3 text-right">
+                    {{ formatCOP(det.PrecioUnitario) }}
+                    <p v-if="det.PrecioNeto && Math.abs(det.PrecioNeto - det.PrecioUnitario) > Math.max(1, 0.02 * det.PrecioUnitario)"
+                       class="text-[10px] text-emerald-700" title="Costo real por unidad después de descuentos">
+                      neto {{ formatCOP(det.PrecioNeto) }}
+                    </p>
+                  </td>
+                  <td class="py-1.5 px-3 text-right font-medium">{{ formatCOP(det.TotalLinea) }}</td>
                 </tr>
               </tbody>
             </table>

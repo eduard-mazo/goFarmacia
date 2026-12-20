@@ -469,6 +469,8 @@ func (s *graphSource) ProcessMessage(ctx context.Context, ref mailMessageRef) (m
 		r := procesarZipContenido(s.db, data, "outlook:"+ref.ID, ref.Subject, emit)
 		mr.nuevas += r.nuevas
 		mr.duplicadas += r.duplicadas
+		mr.xmlArchivados += r.xmlArchivados
+		mr.reprocesadas += r.reprocesadas
 		if r.ultimoNro != "" {
 			mr.ultimoNro = r.ultimoNro
 		}

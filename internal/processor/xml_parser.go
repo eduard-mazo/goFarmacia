@@ -18,6 +18,19 @@ import (
 // Each document can arrive either as a direct XML or wrapped inside an
 // <AttachedDocument> envelope where the actual document is CDATA-encoded
 // inside Attachment/ExternalReference/Description.
+//
+// ParserVersion 2 keeps every value version 1 produced (Code, Quantity,
+// UnitPrice, Total, TaxAmount, Description, Properties) bit-for-bit in the
+// *V1 fields, and adds what v1 discarded: every item identification with its
+// scheme, a validated EAN, CUM, sanitary registration, lot and expiry (also
+// from line notes), unit of measure, pack size, net price after discounts,
+// free-of-charge lines, and order / despatch / payment data from the header.
+//
+// New numeric fields are decoded as strings and converted leniently, so a
+// malformed value in a field v1 never read cannot make the document fail.
+
+// ParserVersion is stored in facturas_compra.parser_version.
+const ParserVersion = 2
 
 // ─── Shared sub-elements ─────────────────────────────────────────────────────
 
@@ -54,7 +67,7 @@ type LegalMonetaryTotal struct {
 	PayableAmount       float64 `xml:"PayableAmount"`
 }
 
-// Item contains product description, code, and extra properties.
+// Item contains product description, code, and extra properties (v1 view).
 type Item struct {
 	// Name is the standard UBL product name (cbc:Name).
 	// Some suppliers populate this while others use Description for LOTE info.
@@ -73,6 +86,17 @@ type SellersItemIdentification struct {
 	ID string `xml:"ID"`
 }
 
+// ItemIdentification keeps the identifier and its scheme attributes.
+type ItemIdentification struct {
+	ID SchemedID `xml:"ID"`
+}
+
+type SchemedID struct {
+	Value      string `xml:",chardata"`
+	SchemeID   string `xml:"schemeID,attr"`
+	SchemeName string `xml:"schemeName,attr"`
+}
+
 type AdditionalItemProperty struct {
 	Name  string `xml:"Name"`
 	Value string `xml:"Value"`
@@ -83,11 +107,119 @@ type Price struct {
 	BaseQuantity float64 `xml:"BaseQuantity"`
 }
 
+type AllowanceCharge struct {
+	ChargeIndicator         string `xml:"ChargeIndicator"`
+	AllowanceChargeReason   string `xml:"AllowanceChargeReason"`
+	MultiplierFactorNumeric string `xml:"MultiplierFactorNumeric"`
+	Amount                  string `xml:"Amount"`
+}
+
+type PricingReference struct {
+	AlternativeConditionPrice []struct {
+		PriceAmount   string `xml:"PriceAmount"`
+		PriceTypeCode string `xml:"PriceTypeCode"`
+	} `xml:"AlternativeConditionPrice"`
+}
+
 // DiscrepancyResponse links a credit/debit note to its original invoice.
 type DiscrepancyResponse struct {
 	ReferenceID  string `xml:"ReferenceID"`
 	ResponseCode string `xml:"ResponseCode"`
 	Description  string `xml:"Description"`
+}
+
+type DocumentReference struct {
+	ID string `xml:"ID"`
+}
+
+type PaymentMeans struct {
+	ID               string `xml:"ID"`
+	PaymentMeansCode string `xml:"PaymentMeansCode"`
+	PaymentDueDate   string `xml:"PaymentDueDate"`
+}
+
+// HeaderExtras holds the v2 header fields shared by every document type.
+type HeaderExtras struct {
+	DueDate                   string              `xml:"DueDate"`
+	OrderReference            []DocumentReference `xml:"OrderReference"`
+	DespatchDocumentReference []DocumentReference `xml:"DespatchDocumentReference"`
+	PaymentMeans              []PaymentMeans      `xml:"PaymentMeans"`
+}
+
+// ─── v2 view (second, independent decoding pass) ────────────────────────────
+//
+// encoding/xml cannot map one element to two fields, so the v2 data is read in
+// a separate pass over the same bytes. Lines are paired with the v1 lines by
+// position (both passes see the same <…Line> elements in document order).
+
+type itemV2 struct {
+	StandardIDs     []ItemIdentification `xml:"StandardItemIdentification"`
+	SellersIDs      []ItemIdentification `xml:"SellersItemIdentification"`
+	AdditionalIDs   []ItemIdentification `xml:"AdditionalItemIdentification"`
+	PackSizeNumeric string               `xml:"PackSizeNumeric"`
+}
+
+type quantityV2 struct {
+	UnitCode string `xml:"unitCode,attr"`
+}
+
+type lineV2 struct {
+	Notes                 []string          `xml:"Note"`
+	InvoicedQuantity      quantityV2        `xml:"InvoicedQuantity"`
+	CreditedQuantity      quantityV2        `xml:"CreditedQuantity"`
+	DebitedQuantity       quantityV2        `xml:"DebitedQuantity"`
+	FreeOfChargeIndicator string            `xml:"FreeOfChargeIndicator"`
+	AllowanceCharges      []AllowanceCharge `xml:"AllowanceCharge"`
+	PricingReference      PricingReference  `xml:"PricingReference"`
+	Item                  itemV2            `xml:"Item"`
+}
+
+func (l lineV2) unitCode() string {
+	for _, u := range []string{l.InvoicedQuantity.UnitCode, l.CreditedQuantity.UnitCode, l.DebitedQuantity.UnitCode} {
+		if u = strings.TrimSpace(u); u != "" {
+			return u
+		}
+	}
+	return ""
+}
+
+// docV2 has no XMLName: it decodes whichever root element it is given.
+type docV2 struct {
+	HeaderExtras
+	InvoiceLines    []lineV2 `xml:"InvoiceLine"`
+	CreditNoteLines []lineV2 `xml:"CreditNoteLine"`
+	DebitNoteLines  []lineV2 `xml:"DebitNoteLine"`
+}
+
+func (d docV2) lines() []lineV2 {
+	switch {
+	case len(d.InvoiceLines) > 0:
+		return d.InvoiceLines
+	case len(d.CreditNoteLines) > 0:
+		return d.CreditNoteLines
+	default:
+		return d.DebitNoteLines
+	}
+}
+
+// applyV2 decodes the v2 view of data and fills the v2 fields of products,
+// which were built by the v1 builders from the same bytes.
+func applyV2(products []ParsedProduct, data []byte) {
+	var d docV2
+	_ = xml.Unmarshal(data, &d) // partial results are fine: v2 fields are best effort
+	orderRef, despatchRef, dueDate, payForm := headerExtras(d.HeaderExtras)
+	lines := d.lines()
+	for i := range products {
+		p := &products[i]
+		p.LineNumber = i + 1
+		p.OrderRef, p.DespatchRef, p.DueDate, p.PaymentForm = orderRef, despatchRef, dueDate, payForm
+		var l lineV2
+		if i < len(lines) {
+			l = lines[i]
+		}
+		enrichLineV2(p, l)
+	}
+	finalizeCodes(products)
 }
 
 // ─── Invoice (tipo 01, 02) ────────────────────────────────────────────────────
@@ -119,18 +251,18 @@ type InvoiceLine struct {
 // ─── CreditNote (tipo 91) ─────────────────────────────────────────────────────
 
 type CreditNote struct {
-	XMLName             xml.Name             `xml:"CreditNote"`
-	ID                  string               `xml:"ID"`
-	UUID                string               `xml:"UUID"`
-	IssueDate           string               `xml:"IssueDate"`
-	IssueTime           string               `xml:"IssueTime"`
-	DocumentCurrency    string               `xml:"DocumentCurrencyCode"`
-	DiscrepancyResponse DiscrepancyResponse  `xml:"DiscrepancyResponse"`
-	Supplier            Supplier             `xml:"AccountingSupplierParty"`
-	Customer            Customer             `xml:"AccountingCustomerParty"`
-	TaxTotal            []TaxTotal           `xml:"TaxTotal"`
-	MonetaryTotal       LegalMonetaryTotal   `xml:"LegalMonetaryTotal"`
-	CreditNoteLines     []CreditNoteLine     `xml:"CreditNoteLine"`
+	XMLName             xml.Name            `xml:"CreditNote"`
+	ID                  string              `xml:"ID"`
+	UUID                string              `xml:"UUID"`
+	IssueDate           string              `xml:"IssueDate"`
+	IssueTime           string              `xml:"IssueTime"`
+	DocumentCurrency    string              `xml:"DocumentCurrencyCode"`
+	DiscrepancyResponse DiscrepancyResponse `xml:"DiscrepancyResponse"`
+	Supplier            Supplier            `xml:"AccountingSupplierParty"`
+	Customer            Customer            `xml:"AccountingCustomerParty"`
+	TaxTotal            []TaxTotal          `xml:"TaxTotal"`
+	MonetaryTotal       LegalMonetaryTotal  `xml:"LegalMonetaryTotal"`
+	CreditNoteLines     []CreditNoteLine    `xml:"CreditNoteLine"`
 }
 
 type CreditNoteLine struct {
@@ -146,19 +278,19 @@ type CreditNoteLine struct {
 // ─── DebitNote (tipo 92) ──────────────────────────────────────────────────────
 
 type DebitNote struct {
-	XMLName                xml.Name             `xml:"DebitNote"`
-	ID                     string               `xml:"ID"`
-	UUID                   string               `xml:"UUID"`
-	IssueDate              string               `xml:"IssueDate"`
-	IssueTime              string               `xml:"IssueTime"`
-	DocumentCurrency       string               `xml:"DocumentCurrencyCode"`
-	DiscrepancyResponse    DiscrepancyResponse  `xml:"DiscrepancyResponse"`
-	Supplier               Supplier             `xml:"AccountingSupplierParty"`
-	Customer               Customer             `xml:"AccountingCustomerParty"`
-	TaxTotal               []TaxTotal           `xml:"TaxTotal"`
-	LegalMonetaryTotal     LegalMonetaryTotal   `xml:"LegalMonetaryTotal"`
-	RequestedMonetaryTotal LegalMonetaryTotal   `xml:"RequestedMonetaryTotal"`
-	DebitNoteLines         []DebitNoteLine      `xml:"DebitNoteLine"`
+	XMLName                xml.Name            `xml:"DebitNote"`
+	ID                     string              `xml:"ID"`
+	UUID                   string              `xml:"UUID"`
+	IssueDate              string              `xml:"IssueDate"`
+	IssueTime              string              `xml:"IssueTime"`
+	DocumentCurrency       string              `xml:"DocumentCurrencyCode"`
+	DiscrepancyResponse    DiscrepancyResponse `xml:"DiscrepancyResponse"`
+	Supplier               Supplier            `xml:"AccountingSupplierParty"`
+	Customer               Customer            `xml:"AccountingCustomerParty"`
+	TaxTotal               []TaxTotal          `xml:"TaxTotal"`
+	LegalMonetaryTotal     LegalMonetaryTotal  `xml:"LegalMonetaryTotal"`
+	RequestedMonetaryTotal LegalMonetaryTotal  `xml:"RequestedMonetaryTotal"`
+	DebitNoteLines         []DebitNoteLine     `xml:"DebitNoteLine"`
 }
 
 type DebitNoteLine struct {
@@ -196,12 +328,36 @@ type CData struct {
 type ParsedProduct struct {
 	// Line-level fields
 	Description string
-	Code        string
-	Quantity    float64
-	UnitPrice   float64
-	Total       float64
-	TaxAmount   float64
-	Properties  map[string]string
+	// Code is the best product code (v2): the supplier's own code, else a
+	// standard code; never a placeholder ("0", "N/A", a scheme name) nor a
+	// code the document repeats for different products.
+	Code       string
+	Quantity   float64
+	UnitPrice  float64 // PriceAmount as sent (list price, before line discounts)
+	Total      float64 // LineExtensionAmount (after line discounts, before tax)
+	TaxAmount  float64
+	Properties map[string]string
+
+	// CodeV1 is the code parser v1 stored (StandardItemIdentification, else
+	// SellersItemIdentification, unvalidated). Used to pair stored lines.
+	CodeV1 string
+
+	// v2 line fields
+	LineNumber        int // 1-based position in the document
+	SellerCode        string
+	StandardCode      string
+	StandardScheme    string
+	EAN               string
+	CUM               string
+	RegistroSanitario string
+	Lote              string
+	Vencimiento       string // YYYY-MM-DD, "" when unknown
+	UnitCode          string
+	PackSize          float64 // > 1 only
+	NetUnitPrice      float64 // Total / Quantity
+	Discount          float64 // sum of line allowances
+	IsFree            bool    // bonificación
+	ReferencePrice    float64 // reference price of a free line
 
 	// Document-level fields
 	InvoiceID    string
@@ -221,7 +377,13 @@ type ParsedProduct struct {
 	ReferenciaDoc string // For credit/debit notes: original invoice number
 	// DocumentUUID is the CUFE (invoices) or CUDE (credit/debit notes) of THIS document.
 	// Populated from the XML UUID element — reliable, avoids BillingReference confusion.
-	DocumentUUID  string
+	DocumentUUID string
+
+	// v2 document fields
+	OrderRef    string
+	DespatchRef string
+	DueDate     string // YYYY-MM-DD
+	PaymentForm string // "contado" | "credito" | ""
 }
 
 // ─── Parsing ──────────────────────────────────────────────────────────────────
@@ -233,21 +395,27 @@ func parseRawBytes(data []byte) ([]ParsedProduct, error) {
 	var inv Invoice
 	xml.Unmarshal(data, &inv) //nolint:errcheck — fall through on mismatch
 	if len(inv.InvoiceLines) > 0 {
-		return buildInvoiceProducts(inv), nil
+		products := buildInvoiceProducts(inv)
+		applyV2(products, data)
+		return products, nil
 	}
 
 	// Try CreditNote (91)
 	var cn CreditNote
 	xml.Unmarshal(data, &cn) //nolint:errcheck
 	if len(cn.CreditNoteLines) > 0 {
-		return buildCreditNoteProducts(cn), nil
+		products := buildCreditNoteProducts(cn)
+		applyV2(products, data)
+		return products, nil
 	}
 
 	// Try DebitNote (92)
 	var dn DebitNote
 	xml.Unmarshal(data, &dn) //nolint:errcheck
 	if len(dn.DebitNoteLines) > 0 {
-		return buildDebitNoteProducts(dn), nil
+		products := buildDebitNoteProducts(dn)
+		applyV2(products, data)
+		return products, nil
 	}
 
 	return nil, fmt.Errorf("tipo de documento no reconocido o sin líneas")
@@ -305,6 +473,35 @@ func resolvePartyName(p Party) string {
 	return name
 }
 
+func headerExtras(h HeaderExtras) (orderRef, despatchRef, dueDate, payForm string) {
+	if len(h.OrderReference) > 0 {
+		orderRef = strings.TrimSpace(h.OrderReference[0].ID)
+	}
+	var refs []string
+	for _, d := range h.DespatchDocumentReference {
+		if id := strings.TrimSpace(d.ID); id != "" {
+			refs = append(refs, id)
+		}
+	}
+	despatchRef = strings.Join(refs, ", ")
+	dueDate = NormalizeDate(h.DueDate)
+	for _, pm := range h.PaymentMeans {
+		switch strings.TrimSpace(pm.ID) {
+		case "1":
+			payForm = "contado"
+		case "2":
+			payForm = "credito"
+		}
+		if dueDate == "" {
+			dueDate = NormalizeDate(pm.PaymentDueDate)
+		}
+		if payForm != "" {
+			break
+		}
+	}
+	return
+}
+
 func buildInvoiceProducts(inv Invoice) []ParsedProduct {
 	supplierName := resolvePartyName(inv.Supplier.Party)
 	customerName := resolvePartyName(inv.Customer.Party)
@@ -323,9 +520,51 @@ func buildInvoiceProducts(inv Invoice) []ParsedProduct {
 	return products
 }
 
-// buildLineProduct creates a ParsedProduct from item fields shared across all document types.
-// It handles LOTE descriptions: preserves LOTE/VENCE data in Properties and upgrades
-// to the cbc:Name field when available (fallback to raw description when not).
+func buildCreditNoteProducts(cn CreditNote) []ParsedProduct {
+	supplierName := resolvePartyName(cn.Supplier.Party)
+	customerName := resolvePartyName(cn.Customer.Party)
+	refDoc := cn.DiscrepancyResponse.ReferenceID
+	var products []ParsedProduct
+	for _, line := range cn.CreditNoteLines {
+		products = append(products, buildLineProduct(
+			line.Item, line.CreditedQuantity, line.Price.PriceAmount,
+			line.LineExtensionAmount, line.TaxTotal,
+			cn.ID, cn.IssueDate, cn.IssueTime,
+			supplierName, cn.Supplier.Party.PartyTaxScheme.CompanyID,
+			customerName, cn.Customer.Party.PartyTaxScheme.CompanyID,
+			cn.DocumentCurrency, cn.MonetaryTotal.PayableAmount,
+			"91", refDoc, cn.UUID,
+		))
+	}
+	return products
+}
+
+func buildDebitNoteProducts(dn DebitNote) []ParsedProduct {
+	supplierName := resolvePartyName(dn.Supplier.Party)
+	customerName := resolvePartyName(dn.Customer.Party)
+	refDoc := dn.DiscrepancyResponse.ReferenceID
+	total := dn.LegalMonetaryTotal.PayableAmount
+	if total == 0 {
+		total = dn.RequestedMonetaryTotal.PayableAmount
+	}
+	var products []ParsedProduct
+	for _, line := range dn.DebitNoteLines {
+		products = append(products, buildLineProduct(
+			line.Item, line.DebitedQuantity, line.Price.PriceAmount,
+			line.LineExtensionAmount, line.TaxTotal,
+			dn.ID, dn.IssueDate, dn.IssueTime,
+			supplierName, dn.Supplier.Party.PartyTaxScheme.CompanyID,
+			customerName, dn.Customer.Party.PartyTaxScheme.CompanyID,
+			dn.DocumentCurrency, total,
+			"92", refDoc, dn.UUID,
+		))
+	}
+	return products
+}
+
+// buildLineProduct creates a ParsedProduct from item fields shared across all
+// document types, with exactly the v1 semantics (code, description, LOTE
+// handling). v2 fields are filled afterwards by enrichLineV2.
 func buildLineProduct(
 	item Item, quantity, unitPrice, lineTotal float64, taxes []TaxTotal,
 	invoiceID, issueDate, issueTime string,
@@ -369,6 +608,7 @@ func buildLineProduct(
 	return ParsedProduct{
 		Description:   desc,
 		Code:          code,
+		CodeV1:        code,
 		Quantity:      quantity,
 		UnitPrice:     unitPrice,
 		Total:         lineTotal,
@@ -387,46 +627,4 @@ func buildLineProduct(
 		ReferenciaDoc: refDoc,
 		DocumentUUID:  docUUID,
 	}
-}
-
-func buildCreditNoteProducts(cn CreditNote) []ParsedProduct {
-	supplierName := resolvePartyName(cn.Supplier.Party)
-	customerName := resolvePartyName(cn.Customer.Party)
-	refDoc := cn.DiscrepancyResponse.ReferenceID
-	var products []ParsedProduct
-	for _, line := range cn.CreditNoteLines {
-		products = append(products, buildLineProduct(
-			line.Item, line.CreditedQuantity, line.Price.PriceAmount,
-			line.LineExtensionAmount, line.TaxTotal,
-			cn.ID, cn.IssueDate, cn.IssueTime,
-			supplierName, cn.Supplier.Party.PartyTaxScheme.CompanyID,
-			customerName, cn.Customer.Party.PartyTaxScheme.CompanyID,
-			cn.DocumentCurrency, cn.MonetaryTotal.PayableAmount,
-			"91", refDoc, cn.UUID,
-		))
-	}
-	return products
-}
-
-func buildDebitNoteProducts(dn DebitNote) []ParsedProduct {
-	supplierName := resolvePartyName(dn.Supplier.Party)
-	customerName := resolvePartyName(dn.Customer.Party)
-	refDoc := dn.DiscrepancyResponse.ReferenceID
-	total := dn.LegalMonetaryTotal.PayableAmount
-	if total == 0 {
-		total = dn.RequestedMonetaryTotal.PayableAmount
-	}
-	var products []ParsedProduct
-	for _, line := range dn.DebitNoteLines {
-		products = append(products, buildLineProduct(
-			line.Item, line.DebitedQuantity, line.Price.PriceAmount,
-			line.LineExtensionAmount, line.TaxTotal,
-			dn.ID, dn.IssueDate, dn.IssueTime,
-			supplierName, dn.Supplier.Party.PartyTaxScheme.CompanyID,
-			customerName, dn.Customer.Party.PartyTaxScheme.CompanyID,
-			dn.DocumentCurrency, total,
-			"92", refDoc, dn.UUID,
-		))
-	}
-	return products
 }

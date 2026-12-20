@@ -24,6 +24,7 @@ func main() {
 	bancolombiasSvc := backend.NewBancolombiaService(db)
 	driveSvc := backend.NewDriveBackupService(db)
 	outlookSvc := backend.NewOutlookService(db)
+	facturasXMLSvc := backend.NewFacturasXMLService(db, gmailSvc, outlookSvc)
 
 	ctx := context.Background()
 	db.Startup(ctx)
@@ -38,6 +39,7 @@ func main() {
 			bancolombiasSvc.Startup(ctx)
 			driveSvc.Startup(ctx)
 			outlookSvc.Startup(ctx)
+			facturasXMLSvc.Startup(ctx)
 		})
 	}
 
@@ -52,7 +54,7 @@ func main() {
 		startServices()
 	}
 
-	e := api.NewRouter(db, gmailSvc, bancolombiasSvc, driveSvc, outlookSvc, assets)
+	e := api.NewRouter(db, gmailSvc, bancolombiasSvc, driveSvc, outlookSvc, facturasXMLSvc, assets)
 
 	port := os.Getenv("PORT")
 	if port == "" {
@@ -76,6 +78,7 @@ func main() {
 	<-quit
 
 	log.Println("Apagando servidor...")
+	facturasXMLSvc.Shutdown()
 	gmailSvc.Shutdown()
 	outlookSvc.Shutdown()
 	bancolombiasSvc.Shutdown()

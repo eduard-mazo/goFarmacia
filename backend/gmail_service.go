@@ -15,7 +15,6 @@ import (
 
 	"goFarmacia/internal/processor"
 
-	"github.com/google/uuid"
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/gmail/v1"
@@ -97,6 +96,10 @@ type SyncResult struct {
 	Total      int            `json:"total"`
 	Nuevas     int            `json:"nuevas"`
 	Duplicadas int            `json:"duplicadas"`
+	// XML archived for documents imported before the XML was kept, and those
+	// documents reprocessed with the current parser.
+	XMLArchivados int      `json:"xmlArchivados"`
+	Reprocesadas  int      `json:"reprocesadas"`
 	Errores    []string       `json:"errores"`
 	Log        []SyncLogEntry `json:"log"`
 	Estado     string         `json:"estado"` // completado | error | cancelado
@@ -123,6 +126,9 @@ type GmailSyncProgress struct {
 	Nuevas     int    `json:"nuevas"`
 	Duplicadas int    `json:"duplicadas"`
 	Errores    int    `json:"errores"`
+	// XMLArchivados / Reprocesadas: see SyncResult.
+	XMLArchivados int `json:"xmlArchivados"`
+	Reprocesadas  int `json:"reprocesadas"`
 	UltimoNro  string `json:"ultimoNro"` // last invoice number imported
 	Error      string `json:"error"`     // fatal error / cancel reason
 	// ReautenticacionRequerida is true when the run failed because the refresh
@@ -142,6 +148,9 @@ type msgProcessResult struct {
 	ultimoNro  string
 	logs       []SyncLogEntry
 	errMsg     string // non-empty on a per-message error (the run continues)
+
+	xmlArchivados int // XML archived for documents that already existed
+	reprocesadas  int // existing documents reprocessed with the current parser
 	fatal      error  // stops the whole run (e.g. refresh token revoked)
 }
 
@@ -518,6 +527,8 @@ func (s *gmailSource) ProcessMessage(ctx context.Context, ref mailMessageRef) (m
 		r := procesarZipContenido(s.g.db, data, "gmail:"+msg.Id, subject, emit)
 		mr.nuevas += r.nuevas
 		mr.duplicadas += r.duplicadas
+		mr.xmlArchivados += r.xmlArchivados
+		mr.reprocesadas += r.reprocesadas
 		if r.ultimoNro != "" {
 			mr.ultimoNro = r.ultimoNro
 		}
@@ -662,7 +673,7 @@ func procesarZipContenido(
 		emit("info", fmt.Sprintf("  ↳ %s [%s] cufe=%.16s… msg=%.16s…",
 			sample.InvoiceID, tipoLabel, cufe, messageID))
 
-		exists, dupInfo, err := db.ExisteFacturaCompraConDetalle(messageID, cufe, sample.InvoiceID, sample.SupplierNIT, sample.DocumentType)
+		existingUUID, dupInfo, err := db.BuscarFacturaCompraExistente(messageID, cufe, sample.InvoiceID, sample.SupplierNIT, sample.DocumentType)
 		if err != nil {
 			msg := fmt.Sprintf("verificar duplicado %s: %v", sample.InvoiceID, err)
 			if mr.errMsg != "" {
@@ -671,47 +682,40 @@ func procesarZipContenido(
 			mr.errMsg += msg
 			continue
 		}
-		if exists {
+		if existingUUID != "" {
 			mr.duplicadas++
-			emit("warn", fmt.Sprintf("  ⚑ duplicado %s — %s", sample.InvoiceID, dupInfo))
+			// Already imported: archive its XML if it has none yet and bring
+			// its data up to the current parser (documents imported before
+			// the XML was kept).
+			stored, rep, err := db.AdjuntarXMLFactura(existingUUID, xmlData, "backfill")
+			switch {
+			case err != nil:
+				msg := fmt.Sprintf("archivar XML de %s: %v", sample.InvoiceID, err)
+				if mr.errMsg != "" {
+					mr.errMsg += "; "
+				}
+				mr.errMsg += msg
+			case stored || rep != nil:
+				accion := "XML archivado"
+				if stored {
+					mr.xmlArchivados++
+				} else {
+					accion = "reprocesado"
+				}
+				detalle := ""
+				if rep != nil {
+					mr.reprocesadas++
+					detalle = fmt.Sprintf(" — %d/%d líneas emparejadas, %d códigos corregidos",
+						rep.Emparejadas, rep.Lineas, rep.CodigosCorregid)
+				}
+				emit("info", fmt.Sprintf("  ⤓ %s %s%s", accion, sample.InvoiceID, detalle))
+			default:
+				emit("warn", fmt.Sprintf("  ⚑ duplicado %s — %s", sample.InvoiceID, dupInfo))
+			}
 			continue
 		}
 
-		fechaEmision, _ := time.ParseInLocation("2006-01-02", sample.IssueDate, time.Local)
-		factura := FacturaCompra{
-			UUID:                uuid.NewString(),
-			ProveedorNIT:        sample.SupplierNIT,
-			ProveedorNombre:     sample.SupplierName,
-			ClienteNIT:          sample.CustomerNIT,
-			ClienteNombre:       sample.CustomerName,
-			NumeroFactura:       sample.InvoiceID,
-			CUFE:                cufe,
-			FechaEmision:        fechaEmision,
-			Moneda:              sample.Currency,
-			Total:               sample.TotalInvoice,
-			Estado:              "PENDIENTE",
-			TipoDocumento:       sample.DocumentType,
-			ReferenciaDocumento: sample.ReferenciaDoc,
-			EmailMessageID:      messageID,
-		}
-
-		var totalIVA, subtotal float64
-		for _, p := range products {
-			totalIVA += p.TaxAmount
-			subtotal += p.Total
-			factura.Detalles = append(factura.Detalles, FacturaCompraDetalle{
-				UUID:           uuid.NewString(),
-				CodigoProducto: p.Code,
-				Descripcion:    p.Description,
-				Cantidad:       p.Quantity,
-				PrecioUnitario: p.UnitPrice,
-				TotalLinea:     p.Total,
-				ImpuestoLinea:  p.TaxAmount,
-				Propiedades:    p.Properties,
-			})
-		}
-		factura.Subtotal = subtotal
-		factura.IVA = totalIVA
+		factura := facturaDesdeProductos(products, messageID, xmlData)
 
 		if err := db.GuardarFacturaCompra(factura); err != nil {
 			if errors.Is(err, ErrFacturaCompraDuplicada) {
