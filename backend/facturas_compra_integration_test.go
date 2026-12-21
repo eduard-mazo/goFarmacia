@@ -1,6 +1,7 @@
 package backend
 
 import (
+	"context"
 	"errors"
 	"os"
 	"testing"
@@ -18,7 +19,7 @@ func integrationDB(t *testing.T) *Db {
 	if dsn == "" {
 		t.Skip("GOFARMACIA_TEST_DSN not set")
 	}
-	d := &Db{Log: GetDbInstance().Log}
+	d := &Db{Log: GetDbInstance().Log, ctx: context.Background()}
 	conn, err := d.NewPostgresDB(dsn)
 	if err != nil {
 		t.Fatalf("connect: %v", err)

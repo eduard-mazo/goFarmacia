@@ -220,7 +220,12 @@ func (d *Db) GuardarFacturaCompra(f FacturaCompra) error {
 		}
 	}
 
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	// Link its lines to catalog products (exact data only; never fails the import).
+	d.autoVincularFactura(f.UUID)
+	return nil
 }
 
 // validFacturaCompraSort maps frontend column IDs to safe SQL column names.

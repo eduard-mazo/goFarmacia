@@ -217,6 +217,16 @@ func NewRouter(
 	admin.GET("/facturas-xml/reporte", handlers.FacturasXMLReporte(facturasXML))
 	admin.GET("/facturas-compra/:uuid/xml", handlers.FacturaCompraXML(db))
 
+	// Vinculación de líneas de compra con productos del catálogo
+	admin.GET("/vinculacion/resumen", handlers.VinculacionResumen(db))
+	admin.GET("/vinculacion/pendientes", handlers.VinculacionPendientes(db))
+	admin.POST("/vinculacion/confirmar", handlers.VinculacionConfirmar(db))
+	admin.POST("/vinculacion/ignorar", handlers.VinculacionIgnorar(db))
+	admin.POST("/vinculacion/desvincular", handlers.VinculacionDesvincular(db))
+	admin.POST("/vinculacion/crear-producto", handlers.VinculacionCrearProducto(db))
+	admin.POST("/vinculacion/recalcular", handlers.VinculacionRecalcular(db))
+	admin.GET("/productos/:uuid/compras", handlers.ComprasDeProducto(db))
+
 	admin.GET("/gmail/auto-sync", handlers.GmailGetAutoSync(gmail))
 	admin.PUT("/gmail/auto-sync", handlers.GmailSetAutoSync(gmail))
 

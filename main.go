@@ -40,6 +40,17 @@ func main() {
 			driveSvc.Startup(ctx)
 			outlookSvc.Startup(ctx)
 			facturasXMLSvc.Startup(ctx)
+			// Link purchase lines to catalog products from exact data
+			// (EAN, barcode code, CUM), so new rules and products apply.
+			go func() {
+				st, err := db.AutoVincular(ctx, "")
+				if err != nil {
+					db.Log.Warnf("[vinculación] arranque: %v", err)
+					return
+				}
+				db.Log.Infof("[vinculación] arranque: %d directas, %d pares aprendidos, %d por par, %d por CUM (%d ms)",
+					st.Directas, st.Aprendidas, st.PorPar, st.PorCUM, st.DuracionMS)
+			}()
 		})
 	}
 

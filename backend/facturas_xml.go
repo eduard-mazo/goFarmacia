@@ -392,7 +392,12 @@ func (d *Db) ReprocesarFacturaCompra(facturaUUID string) (ReprocesoResultado, er
 		facturaUUID, h.OrderRef, h.DespatchRef, h.DueDate, h.PaymentForm, processor.ParserVersion); err != nil {
 		return res, err
 	}
-	return res, tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return res, err
+	}
+	// Codes may have changed: relink the document's lines.
+	d.autoVincularFactura(facturaUUID)
+	return res, nil
 }
 
 // ─── Reporte de calidad ──────────────────────────────────────────────────────

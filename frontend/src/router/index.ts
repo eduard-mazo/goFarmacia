@@ -114,6 +114,13 @@ const routes = [
         meta: { role: "admin" },
       },
       {
+        path: "compras/vincular-productos",
+        name: "VincularProductos",
+        component: () =>
+          import("@/views/Dashboard/Compras/VincularProductos.vue"),
+        meta: { role: "admin" },
+      },
+      {
         path: "compras/archivo-xml",
         name: "ArchivoXML",
         component: () =>
