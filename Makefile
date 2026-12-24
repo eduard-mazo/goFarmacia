@@ -3,8 +3,9 @@
 #  Echo HTTP · Go · Vue 3 · PostgreSQL · Gmail API (DIAN)
 #
 #  Flujo de producción (con systemd):
-#    make deploy          → git pull + build completo + reiniciar servicio
-#    make deploy-go       → git pull + solo recompila Go + reiniciar servicio
+#    make deploy          → actualiza a origin/main + build completo + reiniciar servicio
+#    make deploy-go       → actualiza a origin/main + solo recompila Go + reiniciar servicio
+#    (otra rama: make deploy DEPLOY_BRANCH=nombre)
 #
 #  Flujo de desarrollo:
 #    make dev             → Go server + Vite hot-reload en paralelo
@@ -80,9 +81,9 @@ help:
 	@echo "  Sistema de gestión farmacéutica · Echo HTTP"
 	@echo ""
 	@echo "$(BOLD)  Producción (con systemd instalado)$(RESET)"
-	@echo "  $(GREEN)deploy$(RESET)           git pull + build completo + reiniciar servicio"
-	@echo "  $(GREEN)deploy-go$(RESET)        git pull + solo Go + reiniciar servicio (cambios en backend)"
-	@echo "  $(GREEN)deploy-frontend$(RESET)  git pull + solo frontend + reiniciar servicio (cambios en UI)"
+	@echo "  $(GREEN)deploy$(RESET)           actualiza a origin/main + build completo + reiniciar servicio"
+	@echo "  $(GREEN)deploy-go$(RESET)        actualiza a origin/main + solo Go + reiniciar servicio (cambios en backend)"
+	@echo "  $(GREEN)deploy-frontend$(RESET)  actualiza a origin/main + solo frontend + reiniciar servicio (cambios en UI)"
 	@echo ""
 	@echo "$(BOLD)  Control del servicio systemd$(RESET)"
 	@echo "  $(GREEN)service-start$(RESET)    Inicia el servicio systemd"
@@ -433,7 +434,7 @@ deploy:
 	@echo "$(BOLD)$(CYAN)━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$(RESET)"
 	@echo ""
 	@echo "$(BOLD)[1/4] Pull de cambios$(RESET)"
-	@git pull --ff-only
+	@$(MAKE) --no-print-directory _git-update
 	@echo ""
 	@echo "$(BOLD)[2/4] Build frontend$(RESET)"
 	@$(MAKE) build-frontend
@@ -445,7 +446,7 @@ deploy:
 	@echo "$(BOLD)[4/4] Reiniciando servicio$(RESET)"
 	@$(MAKE) _restart-or-start
 	@echo ""
-	@echo "$(GREEN)✓ Deploy completado — $(VERSION)$(RESET)"
+	@echo "$(GREEN)✓ Deploy completado — $$(git describe --tags --always --dirty 2>/dev/null) ($$(git branch --show-current))$(RESET)"
 	@echo ""
 
 # deploy-go: pull + solo recompila Go + reiniciar
@@ -458,7 +459,7 @@ deploy-go:
 	@echo "$(BOLD)$(CYAN)━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$(RESET)"
 	@echo ""
 	@echo "$(BOLD)[1/3] Pull de cambios$(RESET)"
-	@git pull --ff-only
+	@$(MAKE) --no-print-directory _git-update
 	@echo ""
 	@echo "$(BOLD)[2/3] Build Go$(RESET)"
 	@$(MAKE) build-go
@@ -467,7 +468,7 @@ deploy-go:
 	@echo "$(BOLD)[3/3] Reiniciando servicio$(RESET)"
 	@$(MAKE) _restart-or-start
 	@echo ""
-	@echo "$(GREEN)✓ Deploy Go completado — $(VERSION)$(RESET)"
+	@echo "$(GREEN)✓ Deploy Go completado — $$(git describe --tags --always --dirty 2>/dev/null) ($$(git branch --show-current))$(RESET)"
 	@echo ""
 
 # deploy-frontend: pull + solo recompila frontend + reiniciar
@@ -480,7 +481,7 @@ deploy-frontend:
 	@echo "$(BOLD)$(CYAN)━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━$(RESET)"
 	@echo ""
 	@echo "$(BOLD)[1/3] Pull de cambios$(RESET)"
-	@git pull --ff-only
+	@$(MAKE) --no-print-directory _git-update
 	@echo ""
 	@echo "$(BOLD)[2/3] Build frontend$(RESET)"
 	@$(MAKE) build-frontend
@@ -490,8 +491,46 @@ deploy-frontend:
 	@$(MAKE) _copy-env TARGET_DIR=$(BUILD_DIR)
 	@$(MAKE) _restart-or-start
 	@echo ""
-	@echo "$(GREEN)✓ Deploy frontend completado — $(VERSION)$(RESET)"
+	@echo "$(GREEN)✓ Deploy frontend completado — $$(git describe --tags --always --dirty 2>/dev/null) ($$(git branch --show-current))$(RESET)"
 	@echo ""
+
+# Rama que se despliega en producción. Otra: make deploy DEPLOY_BRANCH=nombre
+DEPLOY_BRANCH ?= main
+
+# _git-update: trae origin, se cambia a $(DEPLOY_BRANCH) si el clon está en otra
+# rama y avanza (solo fast-forward) hasta origin/$(DEPLOY_BRANCH).
+# Se detiene sin tocar nada si hay cambios locales sin commit o si la rama local
+# tiene commits que no están en origin.
+.PHONY: _git-update
+_git-update:
+	@set -e; \
+	if ! git diff --quiet || ! git diff --cached --quiet; then \
+	  echo "$(RED)Error: hay cambios locales sin commit en archivos versionados:$(RESET)"; \
+	  git status --short --untracked-files=no; \
+	  echo "  Guárdalos con 'git stash' o descártalos antes de desplegar."; \
+	  exit 1; \
+	fi; \
+	git fetch --prune origin; \
+	if ! git rev-parse --verify --quiet "origin/$(DEPLOY_BRANCH)" >/dev/null; then \
+	  echo "$(RED)Error: no existe la rama origin/$(DEPLOY_BRANCH).$(RESET)"; \
+	  exit 1; \
+	fi; \
+	ACTUAL=$$(git branch --show-current); \
+	if [ "$$ACTUAL" != "$(DEPLOY_BRANCH)" ]; then \
+	  echo "  $(YELLOW)Cambiando de rama: $${ACTUAL:-(sin rama)} → $(DEPLOY_BRANCH)$(RESET)"; \
+	  if git show-ref --verify --quiet "refs/heads/$(DEPLOY_BRANCH)"; then \
+	    git checkout -q "$(DEPLOY_BRANCH)"; \
+	  else \
+	    git checkout -q -b "$(DEPLOY_BRANCH)" --track "origin/$(DEPLOY_BRANCH)"; \
+	  fi; \
+	fi; \
+	git branch -q --set-upstream-to="origin/$(DEPLOY_BRANCH)" "$(DEPLOY_BRANCH)"; \
+	if ! git merge --ff-only -q "origin/$(DEPLOY_BRANCH)"; then \
+	  echo "$(RED)Error: la rama local $(DEPLOY_BRANCH) tiene commits que no están en origin/$(DEPLOY_BRANCH).$(RESET)"; \
+	  echo "  Revisa con: git log --oneline origin/$(DEPLOY_BRANCH)..$(DEPLOY_BRANCH)"; \
+	  exit 1; \
+	fi; \
+	echo "  $(GREEN)✓$(RESET) $(DEPLOY_BRANCH) en $$(git log -1 --format='%h %s')"
 
 # _restart-or-start: reinicia via systemd si está instalado; de lo contrario
 # muestra instrucción para start-bg.
